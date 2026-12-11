@@ -2,7 +2,7 @@ name: Dashboard patched source
 
 on:
   push:
-    branches: [master, agent/web-review-fixes, agent/web-lock-fix, agent/integrated-final, agent/dashboard-complete, agent/web-device-fix, agent/web-client-ui]
+    branches: [master, agent/web-review-fixes, agent/web-lock-fix, agent/integrated-final, agent/dashboard-complete, agent/web-device-fix, agent/web-client-ui, agent/route-recovery]
   workflow_dispatch:
 
 permissions:
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   verify:
-    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/agent/web-review-fixes' || github.ref == 'refs/heads/agent/web-lock-fix' || github.ref == 'refs/heads/agent/integrated-final' || github.ref == 'refs/heads/agent/dashboard-complete' || github.ref == 'refs/heads/agent/web-device-fix' || github.ref == 'refs/heads/agent/web-client-ui'
+    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/agent/web-review-fixes' || github.ref == 'refs/heads/agent/web-lock-fix' || github.ref == 'refs/heads/agent/integrated-final' || github.ref == 'refs/heads/agent/dashboard-complete' || github.ref == 'refs/heads/agent/web-device-fix' || github.ref == 'refs/heads/agent/web-client-ui' || github.ref == 'refs/heads/agent/route-recovery'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -47,9 +47,52 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
           rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
           cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Confirm both recovery regressions fail without the retry schedule
+        if: github.ref == 'refs/heads/agent/route-recovery'
+        working-directory: patched
+        run: |
+          source_file=mobile/src/main/java/be/mygod/vpnhotspot/net/RouteRecovery.kt
+          cp "$source_file" "$RUNNER_TEMP/RouteRecovery.kt"
+          trap 'cp "$RUNNER_TEMP/RouteRecovery.kt" "$source_file"' EXIT
+          git apply --unidiff-zero - <<'PATCH'
+          --- a/mobile/src/main/java/be/mygod/vpnhotspot/net/RouteRecovery.kt
+          +++ b/mobile/src/main/java/be/mygod/vpnhotspot/net/RouteRecovery.kt
+          @@ -4 +4 @@
+          -    private val delays = longArrayOf(1000, 3000, 5000)
+          +    private val delays = longArrayOf()
+          PATCH
+          if ./gradlew :mobile:testDebugUnitTest --tests be.mygod.vpnhotspot.net.RouteRecoveryTest --console=plain; then
+            exit 1
+          fi
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          reports = list(Path('mobile/build/test-results').rglob('TEST-be.mygod.vpnhotspot.net.RouteRecoveryTest.xml'))
+          assert reports
+          for report in reports:
+              failures = {case.get('name') for case in ET.parse(report).iter('testcase')
+                          if case.find("failure[@type='java.lang.AssertionError']") is not None}
+              assert failures == {'handoffTraces', 'newNetworkResetsRetryBudgetButKeepsCooldown'}, failures
+              print('Red assertions confirmed', sorted(failures))
+          PY
       - name: Compile and run Android JVM unit tests on patched source
         working-directory: patched
         run: ./gradlew :mobile:compileDebugKotlin :mobile:testDebugUnitTest --no-daemon --console=plain
+      - name: Confirm recovery assertions passed on restored candidate
+        if: github.ref == 'refs/heads/agent/route-recovery'
+        working-directory: patched
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          reports = list(Path('mobile/build/test-results').rglob('TEST-be.mygod.vpnhotspot.net.RouteRecoveryTest.xml'))
+          assert reports
+          for report in reports:
+              suite = ET.parse(report).getroot()
+              assert suite.get('tests') == '2' and suite.get('failures') == suite.get('errors') == '0'
+              assert not any(case.find('skipped') is not None for case in suite.iter('testcase'))
+              print('Green assertions confirmed', report.name)
+          PY
       - name: Enable emulator acceleration
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

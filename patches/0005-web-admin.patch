@@ -45,6 +45,41 @@ index f7218955..527809e4 100644
  DNS queries are sent through bionic's Android resolver API:
  
  - `android_res_nsend` starts a one-shot query on the selected Android network;
+diff --git a/docs/vpnhotspotd/routing.md b/docs/vpnhotspotd/routing.md
+index 49d4f808..0cf39f12 100644
+--- a/docs/vpnhotspotd/routing.md
++++ b/docs/vpnhotspotd/routing.md
+@@ -9,6 +9,30 @@ This document is a mutation catalog. Every route, rule, address, firewall, and
+ 
+ ## Mutation Model
+ 
++On an upstream callback, including a new snapshot with equal properties, the
++session owner advances `upstream_generation`. After replacing the configuration
++the daemon resolves the interfaces again, dumps IPv4 policy rules via
++RTM_GETRULE and lists `*filter` and (for Simple NAT) `*nat` via
++`iptables-restore -w --noflush` with `-S` and `COMMIT`. It compares downstream
++lookup tables and the unreachable guard, the FORWARD jump, POSTROUTING jump
++and subnet/interface MASQUERADE rules. It does not probe Internet connectivity,
++individual client counters, netd internals, DNS reachability or IPv6 paths.
++
++`Ack.routing_incomplete` requests another check without undoing a committed
++client update. Only a confirmed missing mutation with resolved upstreams sets
++`routing_drift`. Missing rules leave the applied set for ordinary reconciliation.
++Read errors produce a structured report and cannot authorize withdrawal.
++The first check is followed by a settling check after 1 second. While incomplete,
++additional delays are 3 and 5 seconds. New snapshots supersede pending retries.
++
++Persistent drift on the last two checks permits `ReplaceSession.reapply_upstream`
++once per 30 seconds per session. After confirming the live guard, withdraw only
++this downstream's tracked IPv4 fallback and primary lookup rules in that order
++and its Simple MASQUERADE entries, then reconcile and verify again. Failed lookup
++deletion stops withdrawal. No global Clean, netd disable, extra chain, stored
++identifier or new route is involved. The existing rollback, stop, Clean and
++post-crash cleanup paths below apply to the same rules. Stop cancels timers.
++
+ [`routing.rs`](../../mobile/src/main/rust/vpnhotspotd/src/routing.rs)
+ represents session routing state as `RoutingMutation` values:
+ 
 diff --git a/mobile/build.gradle.kts b/mobile/build.gradle.kts
 index e1aff053..3e571cd9 100644
 --- a/mobile/build.gradle.kts
@@ -1105,6 +1140,176 @@ index 9b3d975a..e152a87d 100644
          val snapshots = monitorSnapshots.map { it.neighbours }.distinctUntilChanged()
      }
  }
+diff --git a/mobile/src/main/java/be/mygod/vpnhotspot/net/RouteRecovery.kt b/mobile/src/main/java/be/mygod/vpnhotspot/net/RouteRecovery.kt
+new file mode 100644
+index 00000000..6ec02836
+--- /dev/null
++++ b/mobile/src/main/java/be/mygod/vpnhotspot/net/RouteRecovery.kt
+@@ -0,0 +1,31 @@
++package be.mygod.vpnhotspot.net
++
++internal class RouteRecovery {
++    private val delays = longArrayOf(1000, 3000, 5000)
++    private var attempt = 0
++    private var previousDrift = false
++    private var rebuild = false
++    private var nextRebuild = 0L
++
++    fun changed() {
++        attempt = 0
++        previousDrift = false
++        rebuild = false
++    }
++
++    fun nextDelay(incomplete: Boolean, drift: Boolean): Long? {
++        rebuild = incomplete && drift && previousDrift && attempt == delays.size
++        previousDrift = drift
++        if (!incomplete && attempt > 0) return null
++        val delay = delays.getOrNull(attempt) ?: return null
++        attempt++
++        return delay
++    }
++
++    fun takeRebuild(now: Long): Boolean {
++        if (!rebuild || now < nextRebuild) return false
++        rebuild = false
++        nextRebuild = now + 30_000
++        return true
++    }
++}
+diff --git a/mobile/src/main/java/be/mygod/vpnhotspot/net/Routing.kt b/mobile/src/main/java/be/mygod/vpnhotspot/net/Routing.kt
+index 955fea59..1c0454d2 100644
+--- a/mobile/src/main/java/be/mygod/vpnhotspot/net/Routing.kt
++++ b/mobile/src/main/java/be/mygod/vpnhotspot/net/Routing.kt
+@@ -3,6 +3,7 @@ package be.mygod.vpnhotspot.net
+ import android.annotation.SuppressLint
+ import android.net.MacAddress
+ import android.net.RouteInfo
++import android.os.SystemClock
+ import android.provider.Settings
+ import androidx.collection.MutableObjectList
+ import androidx.collection.MutableScatterMap
+@@ -35,6 +36,7 @@ import kotlinx.coroutines.Job
+ import kotlinx.coroutines.NonCancellable
+ import kotlinx.coroutines.cancelAndJoin
+ import kotlinx.coroutines.channels.Channel
++import kotlinx.coroutines.delay
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.withContext
+ import okio.ByteString.Companion.toByteString
+@@ -97,6 +99,9 @@ class Routing(private val caller: Any, private val downstream: String) {
+     private var cleaning = false
+ 
+     private sealed class RoutingUpdate(val key: Any) {
++        class Retry(val generation: Long) : RoutingUpdate(Retry) {
++            private companion object
++        }
+         class UpstreamSnapshot(val upstream: UpstreamTracker, val value: Upstream?) : RoutingUpdate(upstream)
+         class NeighboursSnapshot(val neighbours: Collection<NetlinkNeighbour>) : RoutingUpdate(NeighboursSnapshot) {
+             private companion object
+@@ -156,6 +161,9 @@ class Routing(private val caller: Any, private val downstream: String) {
+                 var neighbours: Collection<NetlinkNeighbour> = emptyList()
+                 Timber.i("Started routing for $downstream by $caller")
+                 val pendingUpdates = MutableScatterMap<Any, RoutingUpdate>()
++                val recovery = RouteRecovery()
++                var timer: Job? = null
++                var pendingClients = false
+                 for (update in updates) {
+                     pendingUpdates[update.key] = update
+                     while (true) {
+@@ -164,10 +172,12 @@ class Routing(private val caller: Any, private val downstream: String) {
+                     }
+                     try {
+                         var upstreamChanged = false
+-                        var clientPolicyChanged = false
++                        var retry = false
++                        var clientPolicyChanged = pendingClients
+                         pendingUpdates.forEachValue { pending ->
+                             withContext(NonCancellable) {
+                                 when (pending) {
++                                    is RoutingUpdate.Retry -> retry = pending.generation == upstreamGeneration
+                                     is RoutingUpdate.UpstreamSnapshot -> {
+                                         upstreamChanged = pending.upstream.update(pending.value) || upstreamChanged
+                                     }
+@@ -182,7 +192,12 @@ class Routing(private val caller: Any, private val downstream: String) {
+                                 }
+                             }
+                         }
+-                        if (upstreamChanged) ++upstreamGeneration
++                        if (upstreamChanged) {
++                            timer?.cancel()
++                            recovery.changed()
++                        }
++                        val verify = upstreamChanged || retry
++                        if (verify) ++upstreamGeneration
+                         var clientSnapshot: ScatterMap<Inet4Address, MacAddress> = clients
+                         var allowedMacSnapshot: ScatterSet<MacAddress> = allowedMacs
+                         var nextClients: ScatterMap<Inet4Address, MacAddress>? = null
+@@ -220,19 +235,34 @@ class Routing(private val caller: Any, private val downstream: String) {
+                                 true
+                             }
+                         } else false
+-                        if (upstreamChanged || clientsChanged) try {
+-                            withContext(NonCancellable) {
+-                                DaemonController.replaceSession(
+-                                    session.id,
+-                                    nextConfig(clientSnapshot, allowedMacSnapshot),
+-                                )
++                        if (verify || clientsChanged) {
++                            val ack = try {
++                                withContext(NonCancellable) {
++                                    DaemonController.replaceSession(
++                                        session.id,
++                                        nextConfig(clientSnapshot, allowedMacSnapshot),
++                                    )
++                                }
++                            } catch (e: CancellationException) {
++                                throw e
++                            } catch (e: Exception) {
++                                Timber.w(e)
++                                SmartSnackbar.make(e).show()
++                                null
+                             }
+-                        } catch (e: CancellationException) {
+-                            throw e
+-                        } catch (e: Exception) {
+-                            Timber.w(e)
+-                            SmartSnackbar.make(e).show()
+-                            continue
++                            pendingClients = ack == null && clientsChanged
++                            if (verify) {
++                                val generation = upstreamGeneration
++                                val incomplete = ack?.routing_incomplete != false
++                                val drift = ack?.routing_drift == true
++                                if (incomplete) Timber.w("Routing generation $generation incomplete, drift=$drift")
++                                val wait = recovery.nextDelay(incomplete, drift)
++                                if (wait != null) timer = launch {
++                                    delay(wait)
++                                    updates.send(RoutingUpdate.Retry(generation))
++                                } else if (!incomplete) Timber.i("Routing generation $generation verified")
++                            }
++                            if (ack == null) continue
+                         }
+                         if (clientsChanged) withContext(NonCancellable) {
+                             val committedClients = nextClients!!
+@@ -256,6 +286,17 @@ class Routing(private val caller: Any, private val downstream: String) {
+                             allowedMacs.clear()
+                             allowedMacs.addAll(nextAllowedMacs!!)
+                         }
++                        if (verify && primaryUpstream.upstream === Upstreams.primary.value &&
++                                fallbackUpstream.upstream === Upstreams.fallback.value &&
++                                recovery.takeRebuild(SystemClock.elapsedRealtime())) {
++                            Timber.w("Reapplying upstream rules for $downstream")
++                            ++upstreamGeneration
++                            val result = withContext(NonCancellable) {
++                                DaemonController.replaceSession(session.id, nextConfig(), reapply = true)
++                            }
++                            if (result.routing_incomplete) Timber.w("Upstream reapply incomplete for $downstream")
++                            else Timber.i("Upstream reapply verified for $downstream")
++                        }
+                     } catch (e: CancellationException) {
+                         throw e
+                     } catch (e: Exception) {
 diff --git a/mobile/src/main/java/be/mygod/vpnhotspot/net/monitor/TrafficRecorder.kt b/mobile/src/main/java/be/mygod/vpnhotspot/net/monitor/TrafficRecorder.kt
 index 22a174cb..0491a16c 100644
 --- a/mobile/src/main/java/be/mygod/vpnhotspot/net/monitor/TrafficRecorder.kt
@@ -1177,6 +1382,19 @@ index 22a174cb..0491a16c 100644
      }
  
      /**
+diff --git a/mobile/src/main/java/be/mygod/vpnhotspot/net/monitor/Upstreams.kt b/mobile/src/main/java/be/mygod/vpnhotspot/net/monitor/Upstreams.kt
+index 8d20bc91..c97bf473 100644
+--- a/mobile/src/main/java/be/mygod/vpnhotspot/net/monitor/Upstreams.kt
++++ b/mobile/src/main/java/be/mygod/vpnhotspot/net/monitor/Upstreams.kt
+@@ -29,7 +29,7 @@ import kotlinx.coroutines.flow.stateIn
+ import timber.log.Timber
+ import java.util.regex.PatternSyntaxException
+ 
+-data class Upstream(val network: Network, val properties: LinkProperties)
++class Upstream(val network: Network, val properties: LinkProperties)
+ 
+ object Upstreams {
+     const val KEY_PRIMARY = "service.upstream"
 diff --git a/mobile/src/main/java/be/mygod/vpnhotspot/root/WebListener.kt b/mobile/src/main/java/be/mygod/vpnhotspot/root/WebListener.kt
 new file mode 100644
 index 00000000..63306543
@@ -1370,6 +1588,188 @@ index 00000000..63306543
 +        }
 +    }
 +}
+diff --git a/mobile/src/main/java/be/mygod/vpnhotspot/root/daemon/DaemonController.kt b/mobile/src/main/java/be/mygod/vpnhotspot/root/daemon/DaemonController.kt
+index 14f41656..9014f0fe 100644
+--- a/mobile/src/main/java/be/mygod/vpnhotspot/root/daemon/DaemonController.kt
++++ b/mobile/src/main/java/be/mygod/vpnhotspot/root/daemon/DaemonController.kt
+@@ -97,9 +97,8 @@ object DaemonController {
+         return SessionCall(call.id, eventFlow(call, cancelOnClose = false))
+     }
+ 
+-    suspend fun replaceSession(sessionId: Long, config: SessionConfig) {
+-        request(ClientEnvelope(replace_session = ReplaceSessionCommand(sessionId, config))).requireAck()
+-    }
++    suspend fun replaceSession(sessionId: Long, config: SessionConfig, reapply: Boolean = false): Ack =
++        request(ClientEnvelope(replace_session = ReplaceSessionCommand(sessionId, config, reapply))).requireAck()
+ 
+     suspend fun readTrafficCounters(): List<TrafficCounter> {
+         val reply = request(ClientEnvelope(read_traffic_counters = ReadTrafficCountersCommand()))
+@@ -387,11 +386,7 @@ object DaemonController {
+         return this
+     }
+ 
+-    private fun ReplyFrame.requireAck() {
+-        if (ack == null) {
+-            throw IOException("Unexpected daemon reply $this")
+-        }
+-    }
++    private fun ReplyFrame.requireAck() = ack ?: throw IOException("Unexpected daemon reply $this")
+ 
+     private fun EventFrame.requireAck() {
+         if (ack == null) {
+diff --git a/mobile/src/main/proto/daemon.proto b/mobile/src/main/proto/daemon.proto
+index 5cf6d4c9..1090e643 100644
+--- a/mobile/src/main/proto/daemon.proto
++++ b/mobile/src/main/proto/daemon.proto
+@@ -28,6 +28,7 @@ message StartSessionCommand {
+ message ReplaceSessionCommand {
+   uint64 session_id = 1;
+   SessionConfig config = 2;
++  bool reapply_upstream = 3;
+ }
+ 
+ message ReadTrafficCountersCommand {}
+@@ -124,7 +125,10 @@ message CompleteFrame {
+   uint64 call_id = 1;
+ }
+ 
+-message Ack {}
++message Ack {
++  bool routing_incomplete = 1;
++  bool routing_drift = 2;
++}
+ 
+ message TrafficCounters {
+   repeated TrafficCounter counters = 1;
+diff --git a/mobile/src/main/rust/vpnhotspotd/src/control.rs b/mobile/src/main/rust/vpnhotspotd/src/control.rs
+index ba1fe770..b97de5ab 100644
+--- a/mobile/src/main/rust/vpnhotspotd/src/control.rs
++++ b/mobile/src/main/rust/vpnhotspotd/src/control.rs
+@@ -292,16 +292,17 @@ async fn handle_command(
+             }
+         }
+         daemon::client_envelope::Command::ReplaceSession(command) => {
+-            replace_session(
++            let ack = replace_session(
+                 &state,
+                 command.session_id,
++                command.reapply_upstream,
+                 read_session_config(command.config.ok_or_else(|| {
+                     io::Error::new(io::ErrorKind::InvalidData, "missing replace session config")
+                 })?)?,
+                 sender,
+             )
+             .await?;
+-            Ok(CallOutput::Reply(ack_reply_frame(id)))
++            Ok(CallOutput::Reply(ack_reply_frame(id, ack)))
+         }
+         daemon::client_envelope::Command::ReadTrafficCounters(_) => {
+             let sessions = state
+@@ -349,7 +350,10 @@ async fn handle_command(
+                         ("count", command.addresses.len().to_string()),
+                     ],
+                 )?;
+-            Ok(CallOutput::Reply(ack_reply_frame(id)))
++            Ok(CallOutput::Reply(ack_reply_frame(
++                id,
++                daemon::Ack::default(),
++            )))
+         }
+         daemon::client_envelope::Command::CleanRouting(command) => {
+             let sessions = state.drain_sessions().await;
+@@ -373,7 +377,10 @@ async fn handle_command(
+             routing::clean(&mut handle, &command)
+                 .await
+                 .with_report_context("control.clean_routing")?;
+-            Ok(CallOutput::Reply(ack_reply_frame(id)))
++            Ok(CallOutput::Reply(ack_reply_frame(
++                id,
++                daemon::Ack::default(),
++            )))
+         }
+     }
+ }
+@@ -483,9 +490,10 @@ async fn start_session(
+ async fn replace_session(
+     state: &Arc<State>,
+     session_id: u64,
++    reapply: bool,
+     config: vpnhotspotd::shared::model::SessionConfig,
+     sender: &ControllerSender,
+-) -> io::Result<()> {
++) -> io::Result<daemon::Ack> {
+     let slot = state
+         .sessions
+         .lock()
+@@ -526,9 +534,9 @@ async fn replace_session(
+                     ],
+                 )
+         })?;
+-        control.replace_config(config)?
++        control.replace_config(config, reapply)?
+     };
+-    pending
++    let ack = pending
+         .receive()
+         .await
+         .with_report_context("control.replace_session")?
+@@ -536,7 +544,7 @@ async fn replace_session(
+     state
+         .update_ipsec_session(&slot, &ipsec_config, sender)
+         .await;
+-    Ok(())
++    Ok(ack)
+ }
+ 
+ async fn remove_session_slot(state: &State, slot: &Arc<SessionState>) {
+diff --git a/mobile/src/main/rust/vpnhotspotd/src/control/session_control.rs b/mobile/src/main/rust/vpnhotspotd/src/control/session_control.rs
+index 74007df4..8b691cd8 100644
+--- a/mobile/src/main/rust/vpnhotspotd/src/control/session_control.rs
++++ b/mobile/src/main/rust/vpnhotspotd/src/control/session_control.rs
+@@ -20,7 +20,8 @@ pub(super) struct SessionControl {
+ pub(super) enum SessionCommand {
+     Replace {
+         config: SessionConfig,
+-        reply: oneshot::Sender<io::Result<()>>,
++        reapply: bool,
++        reply: oneshot::Sender<io::Result<daemon::Ack>>,
+     },
+     ReadCounters {
+         reply: oneshot::Sender<SessionCounterSnapshot>,
+@@ -116,10 +117,15 @@ impl SessionControl {
+     pub(super) fn replace_config(
+         &self,
+         config: SessionConfig,
+-    ) -> io::Result<PendingSessionReply<io::Result<()>>> {
++        reapply: bool,
++    ) -> io::Result<PendingSessionReply<io::Result<daemon::Ack>>> {
+         let (reply, receiver) = oneshot::channel();
+         self.commands
+-            .send(SessionCommand::Replace { config, reply })
++            .send(SessionCommand::Replace {
++                config,
++                reapply,
++                reply,
++            })
+             .map_err(|_| session_closed_error())?;
+         Ok(PendingSessionReply { reply: receiver })
+     }
+@@ -167,9 +173,13 @@ async fn stop_session(slot: &Arc<SessionState>, withdraw_cleanup: bool) {
+ 
+ async fn handle_session_command(session: &mut Option<Session>, command: SessionCommand) -> bool {
+     match command {
+-        SessionCommand::Replace { config, reply } => {
++        SessionCommand::Replace {
++            config,
++            reapply,
++            reply,
++        } => {
+             let result = match session.as_mut() {
+-                Some(session) => session.replace_config(config).await,
++                Some(session) => session.replace_config(config, reapply).await,
+                 None => Err(session_closed_error()),
+             };
+             let _ = reply.send(result);
 diff --git a/mobile/src/main/rust/vpnhotspotd/src/dns.rs b/mobile/src/main/rust/vpnhotspotd/src/dns.rs
 index f91ef2ff..2af4ddcf 100644
 --- a/mobile/src/main/rust/vpnhotspotd/src/dns.rs
@@ -1420,6 +1820,274 @@ index aba4160f..ed2fdb95 100644
      handle: &mut netlink::RequestConnection,
      downstream: &str,
  ) -> io::Result<Option<DownstreamIpv4>> {
+diff --git a/mobile/src/main/rust/vpnhotspotd/src/routing.rs b/mobile/src/main/rust/vpnhotspotd/src/routing.rs
+index ad62ea27..ecb70bc8 100644
+--- a/mobile/src/main/rust/vpnhotspotd/src/routing.rs
++++ b/mobile/src/main/rust/vpnhotspotd/src/routing.rs
+@@ -16,6 +16,7 @@ mod legacy_cleanup;
+ mod ndc;
+ mod netlink_commands;
+ mod static_addresses;
++mod verify;
+ 
+ use iptables::{
+     apply_iptables_batch, ensure_iptables_chain, ensure_iptables_chain_result, IptablesRule,
+diff --git a/mobile/src/main/rust/vpnhotspotd/src/routing/iptables.rs b/mobile/src/main/rust/vpnhotspotd/src/routing/iptables.rs
+index f04ede59..df1ca87c 100644
+--- a/mobile/src/main/rust/vpnhotspotd/src/routing/iptables.rs
++++ b/mobile/src/main/rust/vpnhotspotd/src/routing/iptables.rs
+@@ -11,7 +11,7 @@ pub(super) struct IptablesRule {
+     pub(super) target: IptablesTarget,
+     pub(super) table: &'static str,
+     pub(super) chain: &'static str,
+-    args: Vec<String>,
++    pub(super) args: Vec<String>,
+ }
+ 
+ impl IptablesRule {
+diff --git a/mobile/src/main/rust/vpnhotspotd/src/routing/verify.rs b/mobile/src/main/rust/vpnhotspotd/src/routing/verify.rs
+new file mode 100644
+index 00000000..12d69cd3
+--- /dev/null
++++ b/mobile/src/main/rust/vpnhotspotd/src/routing/verify.rs
+@@ -0,0 +1,182 @@
++use std::collections::HashSet;
++use std::io;
++
++use rtnetlink::packet_route::rule::{RuleAction as Action, RuleAttribute, RuleMessage};
++use rtnetlink::IpVersion;
++use vpnhotspotd::shared::model::SessionConfig;
++use vpnhotspotd::shared::proto::daemon::{Ack, MasqueradeMode};
++use vpnhotspotd::shared::protocol::IoResultReportExt;
++
++use super::netlink_commands::{IpCommand, IpFamily, IpRuleCommand, RuleAction};
++use super::{RoutingMutation, Runtime};
++use crate::firewall::{self, IptablesTarget};
++use crate::report;
++
++impl Runtime {
++    pub(crate) async fn withdraw_upstream(&mut self) {
++        let rules = match self.connection.dump_rules(IpVersion::V4).await {
++            Ok(rules) => rules,
++            Err(error) => {
++                report::io("routing.reapply.guard", error);
++                return;
++            }
++        };
++        let guarded = self.applied.iter().any(|mutation| matches!(mutation,
++            RoutingMutation::Ip(IpCommand::Rule(command)) if command.family == IpFamily::Ipv4
++                && command.action == RuleAction::Unreachable && rules.iter().any(|rule| matches_rule(rule, command))));
++        if !guarded {
++            return;
++        }
++        for base in [
++            super::RULE_PRIORITY_UPSTREAM_FALLBACK_BASE,
++            super::RULE_PRIORITY_UPSTREAM_BASE,
++        ] {
++            let priority = super::rule_priority(base);
++            for index in (0..self.applied.len()).rev() {
++                if matches!(&self.applied[index], RoutingMutation::Ip(IpCommand::Rule(command))
++                    if command.family == IpFamily::Ipv4 && command.priority == priority &&
++                        command.action == RuleAction::Lookup)
++                {
++                    if !self.applied[index].delete(&mut self.connection).await {
++                        return;
++                    }
++                    self.applied.remove(index);
++                }
++            }
++        }
++        for index in (0..self.applied.len()).rev() {
++            if matches!(&self.applied[index], RoutingMutation::Iptables(rule)
++                if rule.chain == "vpnhotspot_masquerade")
++                && self.applied[index].delete(&mut self.connection).await
++            {
++                self.applied.remove(index);
++            }
++        }
++    }
++
++    pub(crate) async fn verify_upstream(&mut self, config: &SessionConfig) -> Ack {
++        let mut result = self.check_upstream(config).await;
++        if matches!(&result, Ok(ack) if ack.routing_drift) {
++            let desired = self.desired_mutations(config).await;
++            self.reconcile(desired).await;
++            result = self.check_upstream(config).await;
++        }
++        match result {
++            Ok(ack) => ack,
++            Err(error) => {
++                report::io("routing.verify_upstream", error);
++                Ack {
++                    routing_incomplete: true,
++                    routing_drift: false,
++                }
++            }
++        }
++    }
++
++    async fn check_upstream(&mut self, config: &SessionConfig) -> io::Result<Ack> {
++        let desired = self.desired_mutations(config).await;
++        let rules = self
++            .connection
++            .dump_rules(IpVersion::V4)
++            .await
++            .with_report_context("routing.verify_upstream.rules")?;
++        let mut missing = Vec::new();
++        let mut lookups = 0;
++        let mut firewall_rules = HashSet::new();
++        for table in ["filter", "nat"] {
++            if table == "nat" && config.masquerade != MasqueradeMode::Simple {
++                continue;
++            }
++            let input = firewall::restore_input(table, &["-S".to_owned()]);
++            let mut listed = false;
++            firewall::restore_stdout_lines(IptablesTarget::Ipv4, &input, |line| {
++                if line.starts_with("-P ") {
++                    listed = true;
++                }
++                if line.starts_with("-A FORWARD ")
++                    || line.starts_with("-A POSTROUTING ")
++                    || line.starts_with("-A vpnhotspot_masquerade ")
++                {
++                    firewall_rules.insert(line.trim_end().to_owned());
++                }
++            })
++            .await?;
++            if !listed {
++                return Err(io::Error::new(
++                    io::ErrorKind::InvalidData,
++                    "missing iptables policies",
++                ));
++            }
++        }
++        for mutation in &desired {
++            let present = match mutation {
++                RoutingMutation::Ip(IpCommand::Rule(command))
++                    if command.family == IpFamily::Ipv4 =>
++                {
++                    if command.action == RuleAction::Lookup {
++                        lookups += 1;
++                    }
++                    rules.iter().any(|rule| matches_rule(rule, command))
++                }
++                RoutingMutation::Iptables(rule)
++                    if rule.target == IptablesTarget::Ipv4
++                        && matches!(
++                            rule.chain,
++                            "FORWARD" | "POSTROUTING" | "vpnhotspot_masquerade"
++                        ) =>
++                {
++                    firewall_rules.contains(&firewall::restore_line("-A", rule.chain, &rule.args)?)
++                }
++                RoutingMutation::NetdNat { .. } | RoutingMutation::IpForward { .. } => {
++                    self.applied.contains(mutation)
++                }
++                _ => continue,
++            };
++            if !present {
++                missing.push(mutation);
++            }
++        }
++        let interfaces = config
++            .primary_upstream_interfaces
++            .iter()
++            .chain(&config.fallback_upstream_interfaces)
++            .collect::<HashSet<_>>();
++        let unresolved = lookups < interfaces.len()
++            || (config.primary_network.is_some() && config.primary_upstream_interfaces.is_empty())
++            || (config.fallback_network.is_some() && interfaces.is_empty());
++        self.applied.retain(|mutation| !missing.contains(&mutation));
++        Ok(Ack {
++            routing_incomplete: unresolved || !missing.is_empty(),
++            routing_drift: !missing.is_empty() && !unresolved && lookups > 0,
++        })
++    }
++}
++
++fn matches_rule(rule: &RuleMessage, command: &IpRuleCommand) -> bool {
++    let action = match command.action {
++        RuleAction::Lookup => Action::ToTable,
++        RuleAction::Unreachable => Action::Unreachable,
++        RuleAction::Any => return false,
++    };
++    if rule.header.action != action
++        || rule.header.src_len != 0
++        || rule.header.dst_len != 0
++        || rule.header.tos != 0
++        || !rule.header.flags.is_empty()
++    {
++        return false;
++    }
++    let mut interface = None;
++    let mut priority = None;
++    let mut table = u32::from(rule.header.table);
++    for attribute in &rule.attributes {
++        match attribute {
++            RuleAttribute::Iifname(name) => interface = Some(name),
++            RuleAttribute::Priority(value) => priority = Some(*value),
++            RuleAttribute::Table(value) => table = *value,
++            RuleAttribute::Protocol(_) | RuleAttribute::SuppressPrefixLen(u32::MAX) => {}
++            _ => return false,
++        }
++    }
++    interface == Some(&command.iif) && priority == Some(command.priority) && table == command.table
++}
+diff --git a/mobile/src/main/rust/vpnhotspotd/src/session.rs b/mobile/src/main/rust/vpnhotspotd/src/session.rs
+index b4d54cc2..357848a3 100644
+--- a/mobile/src/main/rust/vpnhotspotd/src/session.rs
++++ b/mobile/src/main/rust/vpnhotspotd/src/session.rs
+@@ -11,6 +11,7 @@ use vpnhotspotd::shared::model::{
+     has_client_scoped_ipv6_nat_demand, should_disable_uncommitted_ipv6_nat, Ipv6NatPorts,
+     SessionConfig, SessionPorts,
+ };
++use vpnhotspotd::shared::proto::daemon::Ack;
+ use vpnhotspotd::shared::protocol::IoResultReportExt;
+ 
+ pub(crate) struct Session {
+@@ -111,7 +112,12 @@ impl Session {
+         })
+     }
+ 
+-    pub(crate) async fn replace_config(&mut self, config: SessionConfig) -> io::Result<()> {
++    pub(crate) async fn replace_config(
++        &mut self,
++        config: SessionConfig,
++        reapply: bool,
++    ) -> io::Result<Ack> {
++        let mut ack = Ack::default();
+         let mut config = config;
+         let mut nat66_to_stop = None;
+         let mut nat66_stop_snapshot = None;
+@@ -137,6 +143,9 @@ impl Session {
+         }
+         {
+             let mut current = self.config.lock().await;
++            if reapply {
++                self.routing.withdraw_upstream().await;
++            }
+             self.dns.replace_clients(&config);
+             if let Some(nat66) = self.nat66.as_mut() {
+                 nat66.replace_clients(&config);
+@@ -186,6 +195,9 @@ impl Session {
+             if let Some(nat66) = self.nat66.as_mut() {
+                 nat66.record_config_replacement(&current, &config);
+             }
++            if current.upstream_generation != config.upstream_generation {
++                ack = self.routing.verify_upstream(&config).await;
++            }
+             *current = config;
+         }
+         if let (Some(nat66), Some(snapshot)) = (nat66_to_stop, nat66_stop_snapshot) {
+@@ -196,7 +208,7 @@ impl Session {
+         if let Some(nat66) = self.nat66.as_ref() {
+             nat66.notify_config_changed();
+         }
+-        Ok(())
++        Ok(ack)
+     }
+ 
+     pub(crate) async fn config_snapshot(&self) -> SessionConfig {
 diff --git a/mobile/src/main/rust/vpnhotspotd/src/shared/dns_counter.rs b/mobile/src/main/rust/vpnhotspotd/src/shared/dns_counter.rs
 index a090c9df..76f4cd83 100644
 --- a/mobile/src/main/rust/vpnhotspotd/src/shared/dns_counter.rs
@@ -1556,6 +2224,85 @@ index 3d89d4ed..462cf347 100644
 +        assert_eq!(published[0].received_bytes, retired[0].received_bytes);
      }
  }
+diff --git a/mobile/src/main/rust/vpnhotspotd/src/shared/protocol.rs b/mobile/src/main/rust/vpnhotspotd/src/shared/protocol.rs
+index 6f67ff5a..4c36eea3 100644
+--- a/mobile/src/main/rust/vpnhotspotd/src/shared/protocol.rs
++++ b/mobile/src/main/rust/vpnhotspotd/src/shared/protocol.rs
+@@ -201,8 +201,8 @@ impl<T> IoResultReportExt<T> for io::Result<T> {
+     }
+ }
+ 
+-pub fn ack_reply_frame(id: u64) -> Vec<u8> {
+-    reply_frame(id, daemon::reply_frame::Payload::Ack(daemon::Ack {}))
++pub fn ack_reply_frame(id: u64, ack: daemon::Ack) -> Vec<u8> {
++    reply_frame(id, daemon::reply_frame::Payload::Ack(ack))
+ }
+ 
+ pub fn traffic_counters_frame(id: u64, counters: Vec<daemon::TrafficCounter>) -> Vec<u8> {
+@@ -213,7 +213,10 @@ pub fn traffic_counters_frame(id: u64, counters: Vec<daemon::TrafficCounter>) ->
+ }
+ 
+ pub fn ack_event_frame(id: u64) -> Vec<u8> {
+-    event_frame(id, daemon::event_frame::Payload::Ack(daemon::Ack {}))
++    event_frame(
++        id,
++        daemon::event_frame::Payload::Ack(daemon::Ack::default()),
++    )
+ }
+ 
+ pub fn neighbour_monitor_update_frame<I>(
+diff --git a/mobile/src/test/java/be/mygod/vpnhotspot/net/RouteRecoveryTest.kt b/mobile/src/test/java/be/mygod/vpnhotspot/net/RouteRecoveryTest.kt
+new file mode 100644
+index 00000000..fbf63808
+--- /dev/null
++++ b/mobile/src/test/java/be/mygod/vpnhotspot/net/RouteRecoveryTest.kt
+@@ -0,0 +1,46 @@
++package be.mygod.vpnhotspot.net
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class RouteRecoveryTest {
++    @Test
++    fun handoffTraces() {
++        for ((trace, waits, rebuild) in listOf(
++            Triple("HH", listOf(1000L, null), false),
++            Triple("UUUH", listOf(1000L, 3000L, 5000L, null), false),
++            Triple("UUUU", listOf(1000L, 3000L, 5000L, null), false),
++            Triple("HDDH", listOf(1000L, 3000L, 5000L, null), false),
++            Triple("DUDU", listOf(1000L, 3000L, 5000L, null), false),
++            Triple("UUUD", listOf(1000L, 3000L, 5000L, null), false),
++            Triple("UUDD", listOf(1000L, 3000L, 5000L, null), true),
++        )) {
++            val recovery = RouteRecovery()
++            assertEquals(trace, waits, trace.map { recovery.nextDelay(it != 'H', it == 'D') })
++            assertEquals(trace, rebuild, recovery.takeRebuild(10_000))
++            assertFalse(recovery.takeRebuild(50_000))
++        }
++    }
++
++    @Test
++    fun newNetworkResetsRetryBudgetButKeepsCooldown() {
++        val recovery = RouteRecovery()
++        fun exhaust() {
++            recovery.changed()
++            assertEquals(1000L, recovery.nextDelay(true, true))
++            assertEquals(3000L, recovery.nextDelay(true, true))
++            assertEquals(5000L, recovery.nextDelay(true, true))
++            assertNull(recovery.nextDelay(true, true))
++        }
++        recovery.nextDelay(true, true)
++        exhaust()
++        assertTrue(recovery.takeRebuild(1000))
++        exhaust()
++        assertFalse(recovery.takeRebuild(30_999))
++        exhaust()
++        assertTrue(recovery.takeRebuild(31_000))
++    }
++}
 diff --git a/mobile/src/test/java/be/mygod/vpnhotspot/net/monitor/TrafficRecorderTest.kt b/mobile/src/test/java/be/mygod/vpnhotspot/net/monitor/TrafficRecorderTest.kt
 index b62743f3..95e7904a 100644
 --- a/mobile/src/test/java/be/mygod/vpnhotspot/net/monitor/TrafficRecorderTest.kt

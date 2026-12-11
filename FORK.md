@@ -1,5 +1,9 @@
 # 此 fork 的补丁与发布方式
 
+Web 版在切换上游后核对实际 IPv4 策略路由、转发入口与 Simple NAT。首次更新后 1 秒复核，未恢复时再间隔 3、5 秒重试。最后两次仍确认规则缺失且上游接口已就绪时，只重建当前共享接口的上游规则，每个会话 30 秒内最多一次。手动 Clean/reapply 仍是全局操作。
+
+真机验收时让同一客户端持续发起新的 DNS 和 HTTPS 请求，分别切换蜂窝与 Wi-Fi、断开重连同名 VPN、切换 VPN 应用。记录上游就绪时间、客户端恢复时间、出口是否符合主备策略、流量统计和 Web 页面是否连续。检查无可用上游时不会越过用户设置，也不会无限重建。单元测试不能代替这项验收。
+
 此 fork 以 [Mygod/VPNHotspot](https://github.com/Mygod/VPNHotspot) 的稳定版为基础，维护少量可重放的补丁。当前补丁针对 v2 遗留的 `vpnhotspot_fwd` 链仍引用 `vpnhotspot_acl`、导致 v3 的 Clean/reapply 删除 ACL 失败的情况。它保留其他防火墙错误的报告，不把所有 `iptables-restore` 失败当作成功。
 
 另有一个 Rust 1.99 Clippy 兼容补丁：ICMP 校验和按两个字节迭代的写法改用 `as_chunks::<2>()`。输入为固定 16 字节数组，校验和计算、路由行为及外部状态均不改变，因此不需要新增 routing.md 状态说明。维护分支的上游 master 已将相关函数拆到 `icmp_quote.rs`，稳定版补丁仍针对 v3.0.8 的 `icmp_wire.rs` 重放。
