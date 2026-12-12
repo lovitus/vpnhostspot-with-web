@@ -260,6 +260,29 @@ fun main() = runBlocking {
         check(dashboardTrafficSummary(partial)["sendBytesPerSecond"] == null)
         val empty = samples.sample(emptyList(), 6000, false)
         check(!empty.available && empty.rates.isEmpty() && empty.totals == partial.totals)
+        val churn = DashboardTraffic()
+        repeat(512) { index ->
+            val counter = DashboardTraffic.Counter("source-$index", "mac-$index", 100, 200)
+            val start = index * 2000L
+            churn.sample(listOf(counter), start, true)
+            val snapshot = churn.sample(listOf(counter.copy(sent = 103, received = 207)), start + 1000, true)
+            check(snapshot.totals.size <= 65 && snapshot.lastChange.size <= 65) { "unbounded offline history" }
+            val summary = dashboardTrafficSummary(snapshot)
+            check(summary["sendBytes"] == 3L * (index + 1) && summary["receiveBytes"] == 7L * (index + 1))
+        }
+        val offline = churn.sample(emptyList(), 1024000, false)
+        check(dashboardTrafficSummary(offline)["sendBytes"] == 1536L)
+        val active = List(96) { DashboardTraffic.Counter("source-$it", "mac-$it", 500, 600) }
+        val returning = churn.sample(active, 1025000, true)
+        check(returning.rates.isEmpty() && returning.totals.getValue("mac-0").sent == 0L)
+        check(returning.totals.size == 160 && returning.lastChange.size == 64)
+        val steady = churn.sample(active.map { it.copy(sent = 501) }, 1026000, true)
+        check(steady.rates.size == 96 && dashboardTrafficSummary(steady)["sendBytesPerSecond"] == 96L)
+        check(dashboardTrafficSummary(steady)["sendBytes"] == 1632L)
+        val departure = churn.sample(active.drop(1).map { it.copy(sent = 502) }, 1027000, true)
+        check(dashboardTrafficSummary(departure)["sendBytesPerSecond"] == null)
+        val stable = churn.sample(active.drop(1).map { it.copy(sent = 503) }, 1028000, true)
+        check(dashboardTrafficSummary(stable)["sendBytesPerSecond"] == 95L)
         println("PASS traffic failure preservation, rates, source churn and counter resets")
         val clients = dashboardClients(listOf("mac" to "192.168.1.2", "mac" to "fe80::2",
             "mac" to "192.168.1.2", null to "192.168.1.3", "other" to "192.168.1.4"))
