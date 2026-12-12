@@ -19,6 +19,20 @@ TRUSTED_TAG = 'v3.0.8-p4'
 TRUSTED_SHA = 'ae6f39ed82153b5edf6c797bc1a27e17ab5ee845'
 TRUSTED_CERT = '37990b9e22dd4ee8cf77d78e922af16f7ef329107f15062ecc8e2886e2d3438c'
 ABIS = ('arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64')
+CANDIDATE = Path(__file__).with_name('candidate.json')
+
+
+def candidate_pin():
+    if not CANDIDATE.exists():
+        return None
+    pin = json.loads(CANDIDATE.read_text(encoding='utf-8'))
+    for field, size in [('commit', 40), ('patched_tree', 40), ('patch_sha256', 64), ('master_patch_sha256', 64)]:
+        if not re.fullmatch('[0-9a-f]{%d}' % size, pin[field]):
+            raise ValueError('Invalid candidate pin ' + field)
+    current = CANDIDATE.parents[2] / 'patches/0005-web-admin.patch'
+    if hashlib.sha256(current.read_bytes()).hexdigest() != pin['master_patch_sha256']:
+        raise ValueError('Master patch changed. Refresh or remove the test candidate pin.')
+    return pin
 
 
 def run(*args, cwd=None, env=None):
@@ -123,6 +137,16 @@ def resolve_trusted_source():
 
 def prepare(source, patch, info_path):
     tag, sha = resolve_trusted_source()
+    pin = candidate_pin()
+    if pin:
+        url = 'https://raw.githubusercontent.com/lovitus/vpnhostspot-with-web/' + pin['commit'] + '/patches/0005-web-admin.patch'
+        with urllib.request.urlopen(url, timeout=60) as response:
+            data = response.read()
+        if hashlib.sha256(data).hexdigest() != pin['patch_sha256']:
+            raise ValueError('Unexpected candidate patch')
+        patch = Path('candidate.patch')
+        with patch.open('xb') as output:
+            output.write(data)
     if source.exists():
         raise ValueError('Source destination already exists')
     run('git', 'init', '--quiet', str(source))
@@ -139,6 +163,10 @@ def prepare(source, patch, info_path):
     info = metadata | {'upstream_repository': UPSTREAM, 'upstream_tag': tag, 'upstream_sha': sha,
                        'patch_sha256': hashlib.sha256(patch.read_bytes()).hexdigest(),
                        'patched_tree': run('git', 'write-tree', cwd=source)}
+    if pin:
+        if info['patched_tree'] != pin['patched_tree'] or info['patch_sha256'] != pin['patch_sha256']:
+            raise ValueError('Unexpected candidate source tree')
+        info['candidate_commit'] = pin['commit']
     info_path.parent.mkdir(parents=True, exist_ok=True)
     info_path.write_text(json.dumps(info, indent=2) + '\n', encoding='utf-8')
     print('Prepared', tag, sha, 'with web patch only; version', metadata['version_name'], metadata['version_code'])
@@ -154,6 +182,11 @@ def verify_unsigned(apks, info_path, tools):
 
 def sign(apks, info_path, tools, output):
     info = json.loads(info_path.read_text(encoding='utf-8'))
+    pin = candidate_pin()
+    if pin and (info.get('candidate_commit') != pin['commit'] or info.get('upstream_sha') != TRUSTED_SHA
+                or info.get('patched_tree') != pin['patched_tree'] or info.get('patch_sha256') != pin['patch_sha256']
+                or info.get('package_name') != PACKAGE):
+        raise ValueError('Unsigned transfer does not match the pinned candidate')
     validate_apks(apks)
     key_data = os.environ.pop('APK_SIGNING_KEY', '')
     password = os.environ.pop('APK_SIGNING_PASSWORD', '')
