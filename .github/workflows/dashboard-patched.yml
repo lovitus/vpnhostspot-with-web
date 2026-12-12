@@ -2,7 +2,7 @@ name: Dashboard patched source
 
 on:
   push:
-    branches: [master, agent/web-review-fixes, agent/web-lock-fix, agent/integrated-final, agent/dashboard-complete, agent/web-device-fix, agent/web-client-ui]
+    branches: [master, agent/web-review-fixes, agent/web-lock-fix, agent/integrated-final, agent/dashboard-complete, agent/web-device-fix, agent/web-client-ui, agent/dashboard-insights]
   workflow_dispatch:
 
 permissions:
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   verify:
-    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/agent/web-review-fixes' || github.ref == 'refs/heads/agent/web-lock-fix' || github.ref == 'refs/heads/agent/integrated-final' || github.ref == 'refs/heads/agent/dashboard-complete' || github.ref == 'refs/heads/agent/web-device-fix' || github.ref == 'refs/heads/agent/web-client-ui'
+    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/agent/web-review-fixes' || github.ref == 'refs/heads/agent/web-lock-fix' || github.ref == 'refs/heads/agent/integrated-final' || github.ref == 'refs/heads/agent/dashboard-complete' || github.ref == 'refs/heads/agent/web-device-fix' || github.ref == 'refs/heads/agent/web-client-ui' || github.ref == 'refs/heads/agent/dashboard-insights'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -72,9 +72,18 @@ jobs:
           node-version: '22'
       - name: Exercise compiled production page in Chromium
         run: |
+          set -eo pipefail
           npm install --prefix "$RUNNER_TEMP/dashboard-browser" playwright@1.56.1
           "$RUNNER_TEMP/dashboard-browser/node_modules/.bin/playwright" install --with-deps chromium
-          NODE_PATH="$RUNNER_TEMP/dashboard-browser/node_modules" node tests/dashboard_browser.cjs "$RUNNER_TEMP/dashboard.html" "$RUNNER_TEMP"
+          export NODE_PATH="$RUNNER_TEMP/dashboard-browser/node_modules"
+          if [ "$GITHUB_REF" = refs/heads/agent/dashboard-insights ]; then
+            git worktree add --detach previous ae6f39ed82153b5edf6c797bc1a27e17ab5ee845
+            git show 4b835316453d74df055dd55ecfd85181ad10dbbb:patches/0005-web-admin.patch | git -C previous apply -
+            DASHBOARD_PAGE_OUTPUT="$RUNNER_TEMP/old.html" python3 tests/run_dashboard_behavior.py previous cache
+            if timeout 90 node tests/dashboard_browser.cjs "$RUNNER_TEMP/old.html" "$RUNNER_TEMP" > "$RUNNER_TEMP/red.txt" 2>&1; then exit 1; fi
+            grep -F 'AssertionError [ERR_ASSERTION]: hidden page continued requesting status' "$RUNNER_TEMP/red.txt"
+          fi
+          timeout 240 node tests/dashboard_browser.cjs "$RUNNER_TEMP/dashboard.html" "$RUNNER_TEMP" | tee "$RUNNER_TEMP/dashboard-checks.txt"
       - name: Check Android lifecycle wiring
         env:
           VPNHOTSPOT_SOURCE: ${{ github.workspace }}/patched
@@ -107,4 +116,6 @@ jobs:
             ${{ runner.temp }}/dashboard.html
             ${{ runner.temp }}/dashboard-desktop.png
             ${{ runner.temp }}/dashboard-mobile.png
+            ${{ runner.temp }}/dashboard-trend*.png
+            ${{ runner.temp }}/dashboard-checks.txt
           if-no-files-found: warn

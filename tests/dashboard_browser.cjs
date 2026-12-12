@@ -42,7 +42,13 @@ const server = http.createServer((req,res) => {
  if(mode === 'network') {req.socket.destroy();return;}
  if(mode === 'http') {res.writeHead(503);res.end('{}');return;}
  res.writeHead(200, {'content-type':'application/json;charset=utf-8','cache-control':'no-store'});
- if(mode === 'json') res.end('{invalid');
+ if(mode === 'series') res.end(JSON.stringify({...status,
+   sampledAt:status.sampledAt+requests*30000,
+   diagnostics:{...status.diagnostics,counterSampledAt:status.sampledAt+requests*30000},
+   traffic:{...status.traffic,receiveBytesPerSecond:Math.round(880000+390000*Math.sin(requests*.4)+180000*Math.cos(requests)),
+    sendBytesPerSecond:Math.round(240000+170000*Math.sin(requests*.3))},
+   clients:status.clients.map((item,index)=>({...item,name:index?'客厅电视':'工作笔记本',sendBytes:index?210000:980000,receiveBytes:index?1280000:6420000}))}));
+ else if(mode === 'json') res.end('{invalid');
  else if(mode === 'partial') res.end(JSON.stringify({...status, clients:[status.clients[0], {mac:'bad'}]}));
  else if(mode === 'monitor') res.end(JSON.stringify({...status,neighboursAvailable:false,trafficAvailable:false}));
  else if(mode === 'removed') res.end(JSON.stringify({...status,clients:[status.clients[1]],observedClientCount:1,associatedClientCount:1}));
@@ -53,6 +59,65 @@ const server = http.createServer((req,res) => {
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
  const browser = await chromium.launch({headless:true});
  try {
+  const probe=await browser.newPage({viewport:{width:1440,height:1050}});
+  const start=new Date('2026-01-01T10:00:00Z');
+  await probe.clock.install({time:start});
+  await probe.clock.pauseAt(new Date(start.getTime()+10000));
+  await probe.goto('http://127.0.0.1:'+server.address().port+'/');
+  await probe.locator('#clients .client-card').first().waitFor();
+  const suspend=()=>probe.evaluate(()=>window.dispatchEvent(new Event('pagehide')));
+  await suspend();
+  const beforeHide=requests;
+  await probe.clock.fastForward(3600000);
+  await probe.waitForTimeout(100);
+  assert.equal(requests,beforeHide,'hidden page continued requesting status');
+  const cycle=async(ms,show=false)=>{
+    await probe.evaluate(()=>{
+      window.painted=new Promise(resolve=>{
+        const watch=new MutationObserver(()=>{watch.disconnect();resolve(true)});
+        watch.observe(document.querySelector('#refreshState'),{childList:true});
+      });
+    });
+    if(show)await probe.evaluate(()=>{for(let index=0;index<4;index++)window.dispatchEvent(new Event('pageshow'))});
+    const previous=requests;
+    await probe.clock.fastForward(ms);
+    await probe.evaluate(()=>window.painted);
+    assert.equal(requests,previous+1);
+  };
+  await cycle(10,true);
+  assert.equal(await probe.locator('.plot').getAttribute('data-samples'),'1');
+  assert.match(await probe.locator('#ranking').innerText(),/DNS 发包 20 · 收包 18/);
+  mode='series';
+  await cycle(70000);
+  const idle=requests;
+  await probe.clock.fastForward(29000);
+  await probe.waitForTimeout(100);
+  assert.equal(requests,idle,'idle page refreshed early');
+  const cdp=await probe.context().newCDPSession(probe);
+  const memory=async()=>{
+    await cdp.send('HeapProfiler.collectGarbage');
+    return cdp.send('Memory.getDOMCounters');
+  };
+  let warm;
+  for(let index=0;index<150;index++){
+    await cycle(30001);
+    if(index===65)warm=await memory();
+  }
+  const after=await memory();
+  assert.equal(await probe.locator('.plot').getAttribute('data-samples'),'60');
+  assert.equal(await probe.locator('.plot path').count(),2);
+  assert.equal(await probe.locator('#ranking strong').first().textContent(),'工作笔记本');
+  assert.ok(after.nodes<=warm.nodes+10&&after.jsEventListeners<=warm.jsEventListeners+2,JSON.stringify({warm,after}));
+  console.log('Bounded dashboard counters',JSON.stringify({warm,after}));
+  await probe.screenshot({path:output+'/dashboard-trend.png'});
+  await probe.setViewportSize({width:390,height:844});
+  await probe.emulateMedia({colorScheme:'dark'});
+  await probe.screenshot({path:output+'/dashboard-trend-mobile.png'});
+  mode='valid';
+  await cycle(30001);
+  assert.equal(await probe.locator('.plot').getAttribute('data-samples'),'1');
+  await probe.close();
+  requests=0;
   const page = await browser.newPage({viewport:{width:1440,height:1100},acceptDownloads:true});
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
   await page.goto('http://127.0.0.1:'+server.address().port+'/');
