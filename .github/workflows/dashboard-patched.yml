@@ -2,7 +2,7 @@ name: Dashboard patched source
 
 on:
   push:
-    branches: [master, agent/web-review-fixes, agent/web-lock-fix, agent/integrated-final, agent/dashboard-complete, agent/web-device-fix, agent/web-client-ui, agent/dashboard-power]
+    branches: [master, agent/web-review-fixes, agent/web-lock-fix, agent/integrated-final, agent/dashboard-complete, agent/web-device-fix, agent/web-client-ui, agent/dashboard-power, agent/repeater-handoff]
   workflow_dispatch:
 
 permissions:
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   verify:
-    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/agent/web-review-fixes' || github.ref == 'refs/heads/agent/web-lock-fix' || github.ref == 'refs/heads/agent/integrated-final' || github.ref == 'refs/heads/agent/dashboard-complete' || github.ref == 'refs/heads/agent/web-device-fix' || github.ref == 'refs/heads/agent/web-client-ui' || github.ref == 'refs/heads/agent/dashboard-power'
+    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/agent/web-review-fixes' || github.ref == 'refs/heads/agent/web-lock-fix' || github.ref == 'refs/heads/agent/integrated-final' || github.ref == 'refs/heads/agent/dashboard-complete' || github.ref == 'refs/heads/agent/web-device-fix' || github.ref == 'refs/heads/agent/web-client-ui' || github.ref == 'refs/heads/agent/dashboard-power' || github.ref == 'refs/heads/agent/repeater-handoff'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -47,6 +47,29 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
           rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
           cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Verify failed handoffs with automatic scheduling reverted
+        if: github.ref == 'refs/heads/agent/repeater-handoff'
+        working-directory: patched
+        run: |
+          set -eu
+          policy=mobile/src/main/java/be/mygod/vpnhotspot/net/RouteHandoff.kt
+          cp "$policy" "$RUNNER_TEMP/RouteHandoff.kt"
+          trap 'cp "$RUNNER_TEMP/RouteHandoff.kt" "$policy"' EXIT
+          git apply --unidiff-zero - <<'PATCH'
+          --- a/mobile/src/main/java/be/mygod/vpnhotspot/net/RouteHandoff.kt
+          +++ b/mobile/src/main/java/be/mygod/vpnhotspot/net/RouteHandoff.kt
+          @@ -40 +39,0 @@
+          -            deadline = maxOf(now + 1500, (lastRestart ?: -5000L) + 5000)
+          @@ -49 +47,0 @@
+          -            deadline = now + (1000L shl retries)
+          PATCH
+          if ./gradlew :mobile:testDebugUnitTest --tests 'be.mygod.vpnhotspot.net.RouteHandoffTest' --no-daemon --console=plain; then exit 1; fi
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          suite = ET.parse('mobile/build/test-results/testDebugUnitTest/TEST-be.mygod.vpnhotspot.net.RouteHandoffTest.xml')
+          failures = {case.get('name') for case in suite.findall('testcase') if case.find("failure[@type='java.lang.AssertionError']") is not None}
+          assert failures == {'sameRepeaterNewExit', 'latestPathSurvivesCooldownAndNoNetwork', 'workerFailureIsBounded'}, failures
+          PY
       - name: Compile and run Android JVM unit tests on patched source
         working-directory: patched
         run: ./gradlew :mobile:compileDebugKotlin :mobile:testDebugUnitTest --no-daemon --console=plain
@@ -63,14 +86,13 @@ jobs:
           disable-animations: true
           working-directory: patched
           script: ./gradlew :mobile:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=be.mygod.vpnhotspot.DashboardSocketTest --no-daemon --console=plain
-      - name: Reproduce unbounded offline history on previous candidate
-        if: github.ref == 'refs/heads/agent/dashboard-power'
+      - name: Prepare previous dashboard for handoff regression
+        if: github.ref == 'refs/heads/agent/repeater-handoff'
         run: |
           set -eo pipefail
           git worktree add --detach previous ae6f39ed82153b5edf6c797bc1a27e17ab5ee845
-          git show 867a0857e1f85f6b31350e51b3172b61de8463c5:patches/0005-web-admin.patch | git -C previous apply -
-          if python3 tests/run_dashboard_behavior.py previous traffic > "$RUNNER_TEMP/red.txt" 2>&1; then exit 1; fi
-          grep -F 'IllegalStateException: unbounded offline history' "$RUNNER_TEMP/red.txt"
+          git show 701f9d056ca3b63dd6ef9327cc3a495d98de9f5d:patches/0005-web-admin.patch | git -C previous apply -
+          DASHBOARD_PAGE_OUTPUT="$RUNNER_TEMP/old.html" python3 tests/run_dashboard_behavior.py previous cache
       - name: Execute production Kotlin behavior tests
         env:
           DASHBOARD_PAGE_OUTPUT: ${{ runner.temp }}/dashboard.html
@@ -84,6 +106,10 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/dashboard-browser" playwright@1.56.1
           "$RUNNER_TEMP/dashboard-browser/node_modules/.bin/playwright" install --with-deps chromium
           export NODE_PATH="$RUNNER_TEMP/dashboard-browser/node_modules"
+          if [ "$GITHUB_REF" = refs/heads/agent/repeater-handoff ]; then
+            if timeout 90 node tests/dashboard_browser.cjs "$RUNNER_TEMP/old.html" "$RUNNER_TEMP" > "$RUNNER_TEMP/red.txt" 2>&1; then exit 1; fi
+            grep -F 'AssertionError [ERR_ASSERTION]: missing handoff diagnostics' "$RUNNER_TEMP/red.txt"
+          fi
           timeout 240 node tests/dashboard_browser.cjs "$RUNNER_TEMP/dashboard.html" "$RUNNER_TEMP" | tee "$RUNNER_TEMP/dashboard-checks.txt"
       - name: Check Android lifecycle wiring
         env:

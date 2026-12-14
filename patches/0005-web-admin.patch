@@ -1,8 +1,22 @@
 diff --git a/README.md b/README.md
-index 68ca4b9b..30428432 100644
+index 68ca4b9b..5c0495c7 100644
 --- a/README.md
 +++ b/README.md
-@@ -246,8 +246,14 @@ Other:
+@@ -58,6 +58,13 @@ This app only indirectly write persistent changes through system APIs thus it sh
+ 
+ Routing, firewall, addresses, and daemon/service state managed by this app are cleaned up when stopped, by Clean, or upon reboot.
+ 
++In this Web build, a change to the repeater's default network or VPN can briefly
++interrupt forwarding while the app rebuilds that interface's routing session.
++The Wi-Fi Direct group stays up. Check the upstream section on the gateway's
++HTTP port 8080 for the recovery reason and last restart. Rule application does
++not confirm Internet connectivity. If the local name fails, try the numeric
++gateway from the client's Wi-Fi settings before manually reapplying rules.
++
+ ### `iptables-restore: line 10 failed` after an upgrade?
+ 
+ Stop VPN sharing before updating. Rules left by v2 can keep the old forwarding
+@@ -246,8 +253,14 @@ Other:
    That fallback is expected on only kernels without effective `FRA_IP_PROTO` policy-rule support, which upstream Linux added in 4.17.
    Probe cleanup deletes at most one rule, omitting `FRA_IP_PROTO` when support or
    the mutation outcome is uncertain; repeated stale-rule deletion is reserved for Clean.
@@ -46,13 +60,34 @@ index f7218955..527809e4 100644
  
  - `android_res_nsend` starts a one-shot query on the selected Android network;
 diff --git a/docs/vpnhotspotd/routing.md b/docs/vpnhotspotd/routing.md
-index 49d4f808..0cf39f12 100644
+index 49d4f808..3c68ca38 100644
 --- a/docs/vpnhotspotd/routing.md
 +++ b/docs/vpnhotspotd/routing.md
-@@ -9,6 +9,30 @@ This document is a mutation catalog. Every route, rule, address, firewall, and
+@@ -9,6 +9,51 @@ This document is a mutation catalog. Every route, rule, address, firewall, and
  
  ## Mutation Model
  
++For a running repeater, the Android manager also observes the selected networks,
++their interfaces, transports, validation and reported VPN underlays. On Android
++12 and later the passive best-match source remains subscribed even with a
++custom fallback. This observation cannot select an otherwise excluded network.
++After a path change settles for 1.5 seconds, the manager closes that downstream's
++session and starts a new one. Changes within five seconds of a path restart
++retain the latest pending restart. With neither role available it waits for an
++upstream. A failed worker or exhausted incomplete verification gets up to three
++retries at 1, 2 and 4 seconds. No periodic network probe is involved.
++
++This uses ordinary session cancellation and startup, including counter capture,
++reverse-order withdrawal of tracked mutations, new downstream IPv4 discovery,
++DNS and NAT66 listener creation, link and neighbour replay, and the same
++mutations listed below. The daemon waits for a cancelled predecessor's teardown
++on the same downstream. The transition is not atomic. Existing connections can
++break. No global Clean, group removal, new kernel identifier or netd disable is
++requested by the handoff. Stop joins the owner and cancels pending work. Manual
++Clean joins it with the normal deferred daemon cleanup. Interrupted startup and
++process death use the existing cleanup paths. The separate HTTP listener stays
++bound during handoff and retries failed binds with capped exponential backoff.
++
 +On an upstream callback, including a new snapshot with equal properties, the
 +session owner advances `upstream_generation`. After replacing the configuration
 +the daemon resolves the interfaces again, dumps IPv4 policy rules via
@@ -397,10 +432,10 @@ index 00000000..28f10200
 +        .toSortedMap()
 diff --git a/mobile/src/main/java/be/mygod/vpnhotspot/DashboardPage.kt b/mobile/src/main/java/be/mygod/vpnhotspot/DashboardPage.kt
 new file mode 100644
-index 00000000..08098c7e
+index 00000000..7b21205c
 --- /dev/null
 +++ b/mobile/src/main/java/be/mygod/vpnhotspot/DashboardPage.kt
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,246 @@
 +package be.mygod.vpnhotspot
 +
 +/** Local assets only. All server-supplied identity/error text is rendered through textContent. */
@@ -563,6 +598,17 @@ index 00000000..08098c7e
 + section.append(body);if(!s.clients.length)section.append(el('div',s.neighboursAvailable?'当前没有观测到设备':'设备来源尚不可用；不能据此判断没有设备','empty'));section.append(el('small','系统可能不提供主机名，尤其是 P2P；不按厂商猜测。邻居有效不等于 Wi-Fi 已关联。累计值从本次页面服务首次计数基线开始，不是历史账单。DNS 包数不是成功/失败次数。'));root.append(section);
 + const upstreams=el('section');upstreams.append(el('h2','上游网络'));const nets=el('div',null,'grid networks');nets.append(network('VPN 网络',s.vpn,'vpn',open),network('主上游（程序选择）',s.primary,'primary',open),network('备用上游（可用性）',s.fallback,'fallback',open));upstreams.append(nets,el('p','以上是 Android 网络与链路路由快照。主上游选择、备用可用与逐设备实际出口是不同信息；本页不推断流量是否经过备用。','muted'));root.append(upstreams);
 + const diagnostics=el('section');diagnostics.append(el('h2','诊断'));const dx=el('dl');pair(dx,'记录器计数观测',s.diagnostics.counterObservation==='recorder_reply_observed'?'已有计数发布；可能缺少部分源':'不可用或等待原有记录周期');pair(dx,'守护进程完整健康','不可用：部分计数回复不能证明所有源健康');pair(dx,'计数采样时间',time(s.diagnostics.counterSampledAt));pair(dx,'计数样本年龄',duration(s.diagnostics.counterAgeMillis));pair(dx,'DNS 状态','仅有现有解析器发送/接收包计数；成功率、失败次数和实时健康不可用');pair(dx,'路由状态','可查看上游链路路由；下游实际转发与逐流出口状态不可用');pair(dx,'程序 / 补丁',s.diagnostics.appVersion+' ('+s.diagnostics.versionCode+') · '+s.diagnostics.patchRelease);pair(dx,'Android / 内核',s.diagnostics.android+' / API '+s.diagnostics.androidApi+' / '+(s.diagnostics.kernel||missing));pair(dx,'设备开机时间',duration(s.diagnostics.deviceUptimeMillis));diagnostics.append(dx,el('h3','最近观测错误'));const errors=el('div');for(const e of s.diagnostics.recentErrors)errors.append(el('p',time(e.at)+' · '+e.source+' · '+e.message));if(!s.diagnostics.recentErrors.length)errors.append(el('p','本次页面服务没有记录到观测错误','muted'));diagnostics.append(errors,el('small','范围：记录器发布、邻居监控及名称读取；不是完整 Android 系统日志。'));root.append(diagnostics);
++ const recovery=s.diagnostics.recovery;
++ if(recovery){
++  const info=el('dl'),reason={initial:'首次启动',offline:'无可用上游',restored:'上游恢复',primary:'主上游变化',default:'默认网络变化',fallback:'备用上游变化',session:'路由任务退出'};
++  const state={starting:'启动中',checking:'等待规则确认',applied:'规则已应用',incomplete:'规则确认未通过',rebuilding:'正在重建',failed:'路由任务退出'};
++  pair(info,'默认网络观测',[...(recovery.transports||[]),...(recovery.physical||[])].join(' · ')||'未知');
++  pair(info,'主上游底层网络 ID',recovery.underlying?.join(' · ')||'未知');
++  pair(info,'最近变化',reason[recovery.reason]||'未知');pair(info,'变化时间',time(recovery.changedAt));
++  pair(info,'路由会话',!recovery.available?'等待上游':recovery.pending?'等待重建':state[s.diagnostics.routingState]||'未知');
++  pair(info,'自动重建次数',number(recovery.attempts));pair(info,'最近重建',time(recovery.restartedAt));
++  upstreams.append(el('h3','切网与自动恢复'),info,el('small','规则状态不代表客户端已联网。'));
++ }
 + upstreams.id='links';diagnostics.id='diagnostics';root.insertBefore(overview,diagnostics);
 + root.append(el('footer','只读页面 · 趋势仅保留在当前标签页 · 导出原始状态快照'));
 + return root;
@@ -738,10 +784,49 @@ index e3f54850..bac89973 100644
      }
  
 diff --git a/mobile/src/main/java/be/mygod/vpnhotspot/RoutingManager.kt b/mobile/src/main/java/be/mygod/vpnhotspot/RoutingManager.kt
-index ec1ab859..b89ce8b7 100644
+index ec1ab859..d4e7efbb 100644
 --- a/mobile/src/main/java/be/mygod/vpnhotspot/RoutingManager.kt
 +++ b/mobile/src/main/java/be/mygod/vpnhotspot/RoutingManager.kt
-@@ -82,6 +82,7 @@ abstract class RoutingManager(private val caller: Any, val downstream: String, p
+@@ -1,22 +1,38 @@
+ package be.mygod.vpnhotspot
+ 
+ import android.os.Build
++import android.os.SystemClock
+ import androidx.collection.MutableScatterMap
+ import androidx.core.content.edit
+ import be.mygod.vpnhotspot.App.Companion.app
+ import be.mygod.vpnhotspot.net.Routing
++import be.mygod.vpnhotspot.net.RouteHandoff
++import be.mygod.vpnhotspot.net.monitor.Upstream
++import be.mygod.vpnhotspot.net.monitor.Upstreams
++import be.mygod.vpnhotspot.util.allInterfaceNames
+ import be.mygod.vpnhotspot.net.Routing.Ipv6Mode
+ import be.mygod.vpnhotspot.net.TetherType
+ import be.mygod.vpnhotspot.net.wifi.WifiDoubleLock
+ import be.mygod.vpnhotspot.root.daemon.MasqueradeMode
+ import be.mygod.vpnhotspot.widget.SmartSnackbar
+ import kotlinx.coroutines.CompletableDeferred
++import kotlinx.coroutines.CoroutineExceptionHandler
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.CoroutineStart
+ import kotlinx.coroutines.DelicateCoroutinesApi
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.GlobalScope
+ import kotlinx.coroutines.Job
++import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.cancelAndJoin
++import kotlinx.coroutines.channels.Channel
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.flow.combine
++import kotlinx.coroutines.flow.distinctUntilChanged
++import kotlinx.coroutines.flow.flowOf
++import kotlinx.coroutines.isActive
++import kotlinx.coroutines.withContext
++import kotlinx.coroutines.withTimeoutOrNull
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.sync.Mutex
+ import kotlinx.coroutines.sync.withLock
+@@ -82,6 +98,7 @@ abstract class RoutingManager(private val caller: Any, val downstream: String, p
                  val routings = monitor.withLock {
                      buildList(active.size) {
                          active.forEachValue { manager ->
@@ -749,15 +834,145 @@ index ec1ab859..b89ce8b7 100644
                              manager.routing?.also {
                                  manager.routing = null
                                  add(it)
-@@ -217,6 +218,7 @@ abstract class RoutingManager(private val caller: Any, val downstream: String, p
-         routing.masqueradeMode = masqueradeMode
-         routing.configure()
-         routing.start()
+@@ -102,7 +119,7 @@ abstract class RoutingManager(private val caller: Any, val downstream: String, p
+                     buildList(active.size) {
+                         active.forEachValue { manager ->
+                             if (manager.started && manager.routing == null) {
+-                                val routing = Routing(manager.caller, manager.downstream)
++                                val routing = manager.ManagedRouting()
+                                 manager.routing = routing
+                                 add(manager to routing)
+                             }
+@@ -143,7 +160,7 @@ abstract class RoutingManager(private val caller: Any, val downstream: String, p
+     /**
+      * Thread safety: needs protection by [monitor]!
+      */
+-    private var routing: Routing? = null
++    private var routing: ManagedRouting? = null
+     private var isWifi = forceWifi || TetherType.ofInterface(downstream).isWifi
+     private var tetherTypeJob: Job? = null
+ 
+@@ -152,7 +169,7 @@ abstract class RoutingManager(private val caller: Any, val downstream: String, p
+             var clean: CompletableDeferred<Unit>? = null
+             val routing = monitor.withLock {
+                 clean = cleaning
+-                var routing: Routing? = null
++                var routing: ManagedRouting? = null
+                 if (clean == null) active.compute(downstream) { _, other ->
+                     when (other) {
+                         null -> {
+@@ -209,14 +226,105 @@ abstract class RoutingManager(private val caller: Any, val downstream: String, p
+         if (isWifi) WifiDoubleLock.release(this)
+     }
+ 
+-    private fun newRoutingLocked() = Routing(caller, downstream).also {
++    private fun newRoutingLocked() = ManagedRouting().also {
+         routing = it
+         startRoutingLocked(it)
+     }
+-    private fun startRoutingLocked(routing: Routing) {
+-        routing.masqueradeMode = masqueradeMode
+-        routing.configure()
+-        routing.start()
++    private fun startRoutingLocked(routing: ManagedRouting) {
 +        WebAdmin.start(downstream)
++        routing.owner.start()
++    }
++
++    private inner class ManagedRouting {
++        @Volatile private var cleaningSession = false
++        private var current = Routing(caller, downstream)
++
++        private fun Upstream.exit() = RouteHandoff.Exit(network.networkHandle, properties.allInterfaceNames.toSet(),
++            buildSet {
++                if (path?.wifi == true) add("Wi-Fi")
++                if (path?.cellular == true) add("cellular")
++                if (path?.vpn == true) add("VPN")
++            }, path?.underlying?.map { it.networkHandle }, path?.validated == true)
++
++        val owner = CoroutineScope(Dispatchers.Default + CoroutineExceptionHandler { _, error ->
++            Timber.e(error, "Routing manager failed on %s", downstream)
++            WebAdmin.routeState(downstream, "failed")
++            SmartSnackbar.make(error).show()
++        }).launch(start = CoroutineStart.LAZY) {
++            val handoff = RouteHandoff()
++            val wake = Channel<Unit>(Channel.CONFLATED)
++            val changes = Channel<RouteHandoff.Paths>(Channel.CONFLATED)
++            val repeater = caller is RepeaterService
++            if (repeater) launch {
++                combine(Upstreams.primary, Upstreams.fallback,
++                    if (Build.VERSION.SDK_INT >= 31) Upstreams.default else flowOf(null)) { primary, fallback, physical ->
++                    RouteHandoff.Paths(primary?.exit(), fallback?.exit(), physical?.exit())
++                }.distinctUntilChanged().collect {
++                    changes.trySend(it)
++                    wake.trySend(Unit)
++                }
++            }
++            var attempts = 0
++            var restartedAt: Long? = null
++            try {
++                while (isActive) {
++                    current.masqueradeMode = masqueradeMode
++                    current.configure()
++                    val states = Channel<Routing.State>(Channel.CONFLATED)
++                    val worker = current.start { state ->
++                        states.trySend(state)
++                        wake.trySend(Unit)
++                    }
++                    worker.invokeOnCompletion { wake.trySend(Unit) }
++                    var failed = false
++                    while (isActive) {
++                        val now = SystemClock.elapsedRealtime()
++                        changes.tryReceive().getOrNull()?.let {
++                            handoff.observe(it, now)
++                            WebAdmin.routeChange(downstream, handoff, attempts, restartedAt)
++                        }
++                        states.tryReceive().getOrNull()?.let { state ->
++                            WebAdmin.routeState(downstream, state.name.lowercase())
++                            if (repeater && state == Routing.State.INCOMPLETE && handoff.paths?.available == true) {
++                                handoff.failed(now)
++                                WebAdmin.routeChange(downstream, handoff, attempts, restartedAt)
++                            }
++                        }
++                        if (worker.isCompleted && !failed) {
++                            failed = true
++                            if (repeater) handoff.failed(now)
++                            WebAdmin.routeChange(downstream, handoff, attempts, restartedAt)
++                            WebAdmin.routeState(downstream, "failed")
++                        }
++                        if (handoff.take(now)) break
++                        val due = handoff.deadline
++                        if (due == null) wake.receive() else withTimeoutOrNull(due - now) { wake.receive() }
++                    }
++                    ensureActive()
++                    WebAdmin.routeState(downstream, "rebuilding")
++                    current.revert()
++                    ensureActive()
++                    current = Routing(caller, downstream)
++                    attempts++
++                    restartedAt = System.currentTimeMillis()
++                    WebAdmin.routeChange(downstream, handoff, attempts, restartedAt)
++                }
++            } finally {
++                withContext(NonCancellable) {
++                    if (cleaningSession) current.stopForClean().join() else current.revert()
++                }
++            }
++        }
++
++        fun stopForClean() = owner.apply {
++            cleaningSession = true
++            cancel()
++        }
++
++        suspend fun revert() = withContext(NonCancellable) {
++            owner.cancelAndJoin()
++            if (cleaningSession) current.revert()
++        }
      }
  
      protected abstract fun Routing.configure()
-@@ -229,6 +231,7 @@ abstract class RoutingManager(private val caller: Any, val downstream: String, p
+@@ -229,6 +337,7 @@ abstract class RoutingManager(private val caller: Any, val downstream: String, p
              } else {
                  if (started) releaseLocked()
                  started = false
@@ -767,10 +982,10 @@ index ec1ab859..b89ce8b7 100644
                      if (it == null) active.remove(downstream, this@RoutingManager)
 diff --git a/mobile/src/main/java/be/mygod/vpnhotspot/WebAdmin.kt b/mobile/src/main/java/be/mygod/vpnhotspot/WebAdmin.kt
 new file mode 100644
-index 00000000..ff71e955
+index 00000000..c61f8335
 --- /dev/null
 +++ b/mobile/src/main/java/be/mygod/vpnhotspot/WebAdmin.kt
-@@ -0,0 +1,466 @@
+@@ -0,0 +1,502 @@
 +package be.mygod.vpnhotspot
 +
 +import android.net.MacAddress
@@ -796,6 +1011,7 @@ index 00000000..ff71e955
 +import kotlinx.coroutines.flow.distinctUntilChanged
 +import kotlinx.coroutines.flow.map
 +import be.mygod.vpnhotspot.net.NetlinkNeighbour
++import be.mygod.vpnhotspot.net.RouteHandoff
 +import be.mygod.vpnhotspot.net.TetherType
 +import be.mygod.vpnhotspot.net.monitor.TrafficRecorder
 +import be.mygod.vpnhotspot.net.monitor.Upstream
@@ -888,6 +1104,8 @@ index 00000000..ff71e955
 +        @Volatile var vpn: Map<String, Any?>? = null
 +        @Volatile var primary: Map<String, Any?>? = null
 +        @Volatile var fallback: Map<String, Any?>? = null
++        @Volatile var recovery: Map<String, Any?>? = null
++        @Volatile var routingState = "starting"
 +        @Volatile var hostnames = DashboardHostnames(if (Build.VERSION.SDK_INT >= 30) "waiting" else "unsupported")
 +        @Volatile var names: Map<String, String> = emptyMap()
 +        @Volatile var errors: List<Map<String, Any?>> = emptyList()
@@ -897,6 +1115,23 @@ index 00000000..ff71e955
 +            errors = (errors + mapOf("at" to System.currentTimeMillis(), "source" to source,
 +                "message" to message.take(1024))).takeLast(12)
 +        }
++    }
++
++    internal fun routeChange(iface: String, handoff: RouteHandoff, attempts: Int, restartedAt: Long?) {
++        val session = synchronized(lifecycleLock) { sessions[iface] } ?: return
++        val paths = handoff.paths ?: return
++        session.recovery = mapOf(
++            "physical" to paths.physical?.interfaces?.toList(),
++            "transports" to paths.physical?.transports?.toList(),
++            "underlying" to paths.primary?.underlying,
++            "reason" to handoff.reason, "available" to paths.available,
++            "pending" to (handoff.deadline != null), "attempts" to attempts,
++            "changedAt" to handoff.changedAt, "restartedAt" to restartedAt,
++        )
++    }
++
++    internal fun routeState(iface: String, state: String) {
++        synchronized(lifecycleLock) { sessions[iface] }?.routingState = state
 +    }
 +
 +    fun start(iface: String) = synchronized(lifecycleLock) {
@@ -986,6 +1221,7 @@ index 00000000..ff71e955
 +        }
 +        try {
 +            var retryMillis = 500L
++            var bindRetry = 1000L
 +            while (session.resources.active) {
 +                val address = gatewayAddress(iface)
 +                if (address == null) {
@@ -994,6 +1230,7 @@ index 00000000..ff71e955
 +                    continue
 +                }
 +                retryMillis = 500L
++                val startedAt = SystemClock.elapsedRealtime()
 +                try {
 +                    RootManager.use { server -> kotlinx.coroutines.supervisorScope {
 +                        session.gateway = address.hostAddress.orEmpty()
@@ -1022,7 +1259,12 @@ index 00000000..ff71e955
 +                                        try { socket.close() } finally { session.resources.detach(socket) }
 +                                    }
 +                                }
-+                            } catch (_: IOException) { /* private listener closed by owner */ }
++                            } catch (error: IOException) {
++                                if (!privateListener.isClosed) {
++                                    session.error("accept", error.toString())
++                                    rootJob.cancel()
++                                }
++                            }
 +                        }
 +                        val candidate = Closeable { privateListener.close(); rootJob.cancel(); acceptJob.cancel() }
 +                        if (!session.resources.publish(candidate)) return@supervisorScope
@@ -1031,21 +1273,29 @@ index 00000000..ff71e955
 +                                withTimeoutOrNull(GATEWAY_CHECK_MS) { rootJob.join() }
 +                                if (rootJob.isCompleted) {
 +                                    rootJob.await()
-+                                    break
++                                    throw IOException("Dashboard listener ended")
 +                                }
 +                                if (gatewayAddress(iface) != address) break
 +                            }
 +                        } finally { candidate.close(); rootJob.join(); acceptJob.join() }
 +                    } }
++                    bindRetry = 1000L
 +                } catch (e: CancellationException) {
-+                    throw e
++                    if (!currentCoroutineContext().isActive || !session.resources.active) throw e
++                    session.error("listener", e.toString())
 +                } catch (e: Exception) {
 +                    if (session.resources.active) {
 +                        Timber.e(e, "Dashboard unavailable on %s:8080", address.hostAddress)
-+                        SmartSnackbar.make("Dashboard unavailable on ${address.hostAddress}:8080: ${e.message}").show()
++                        session.error("listener", e.toString())
++                        if (bindRetry == 1000L)
++                            SmartSnackbar.make("Dashboard unavailable on ${address.hostAddress}:8080: ${e.message}").show()
 +                    }
-+                    return
 +                }
++                if (!session.resources.active) break
++                if (gatewayAddress(iface) != address) continue
++                if (SystemClock.elapsedRealtime() - startedAt >= GATEWAY_CHECK_MS) bindRetry = 1000L
++                delay(bindRetry)
++                bindRetry = (bindRetry * 2).coerceAtMost(300_000L)
 +            }
 +        } finally {
 +            session.resources.stop()
@@ -1197,7 +1447,8 @@ index 00000000..ff71e955
 +                "counterAgeMillis" to snapshot?.let { (now - it.at).coerceAtLeast(0) },
 +                "dnsStatus" to "resolver packet counters only; health and success/failure totals unavailable",
 +                "routeStatus" to "Android upstream link routes; effective downstream/per-flow routing unavailable",
-+                "recentErrors" to session.errors, "errorScope" to "recorder publication, monitor and name observations only",
++                "routingState" to session.routingState, "recovery" to session.recovery,
++                "recentErrors" to session.errors, "errorScope" to "recorder, listener, monitor and name observations",
 +                "appVersion" to BuildConfig.VERSION_NAME, "versionCode" to BuildConfig.VERSION_CODE,
 +                "patchRelease" to "0005-dashboard-schema3", "android" to Build.VERSION.RELEASE,
 +                "androidApi" to Build.VERSION.SDK_INT, "kernel" to System.getProperty("os.version"),
@@ -1238,23 +1489,29 @@ index 00000000..ff71e955
 +
 +}
 diff --git a/mobile/src/main/java/be/mygod/vpnhotspot/net/NetlinkNeighbour.kt b/mobile/src/main/java/be/mygod/vpnhotspot/net/NetlinkNeighbour.kt
-index 9b3d975a..e152a87d 100644
+index 9b3d975a..0c0f4a2b 100644
 --- a/mobile/src/main/java/be/mygod/vpnhotspot/net/NetlinkNeighbour.kt
 +++ b/mobile/src/main/java/be/mygod/vpnhotspot/net/NetlinkNeighbour.kt
-@@ -17,9 +17,12 @@ import kotlinx.coroutines.flow.SharingStarted
+@@ -13,13 +13,18 @@ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.delay
+ import kotlinx.coroutines.flow.SharingStarted
  import kotlinx.coroutines.flow.catch
  import kotlinx.coroutines.flow.distinctUntilChanged
  import kotlinx.coroutines.flow.drop
 +import kotlinx.coroutines.flow.filter
  import kotlinx.coroutines.flow.map
  import kotlinx.coroutines.flow.runningFold
++import kotlinx.coroutines.flow.retryWhen
  import kotlinx.coroutines.flow.shareIn
 +import kotlinx.coroutines.flow.onStart
 +import kotlinx.coroutines.flow.onCompletion
  import timber.log.Timber
  import okio.ByteString
  import java.io.IOException
-@@ -41,6 +44,9 @@ data class NetlinkNeighbour(val proto: Neighbour) {
+@@ -41,6 +46,9 @@ data class NetlinkNeighbour(val proto: Neighbour) {
      data class Snapshot(
          val neighbours: Collection<NetlinkNeighbour> = emptyList(),
          val bridgeMasterByMember: PersistentMap<String, String> = persistentMapOf(),
@@ -1264,7 +1521,7 @@ index 9b3d975a..e152a87d 100644
      )
  
      companion object {
-@@ -56,7 +62,7 @@ data class NetlinkNeighbour(val proto: Neighbour) {
+@@ -56,7 +64,7 @@ data class NetlinkNeighbour(val proto: Neighbour) {
              }
          }
  
@@ -1273,21 +1530,29 @@ index 9b3d975a..e152a87d 100644
              state.copy(
                  neighbours = state.neighbours.mutate {
                      for (delta in update.neighbour_deltas) {
-@@ -82,8 +88,12 @@ data class NetlinkNeighbour(val proto: Neighbour) {
+@@ -82,8 +90,20 @@ data class NetlinkNeighbour(val proto: Neighbour) {
                      }
                  } ?: state.bridgeMasterByMember,
              )
 -        }.drop(1).distinctUntilChanged().map { Snapshot(it.neighbours.values, it.bridgeMasterByMember) }.catch { e ->
 +        }.drop(1).distinctUntilChanged().map { Snapshot(it.neighbours.values, it.bridgeMasterByMember) }
 +            .onStart { emit(Snapshot(available = false)) }
-+            .onCompletion { cause -> if (cause == null) emit(Snapshot(available = false, unavailableReason = "monitor completed")) }
++            .onCompletion { cause -> if (cause == null) throw IOException("Neighbour monitor completed") }
++            .retryWhen { cause, attempt ->
++                if (cause !is Exception || cause is CancellationException || attempt >= 3) false else {
++                    emit(Snapshot(available = false, unavailableReason = cause.toString()))
++                    Timber.w(cause)
++                    delay(1000L shl attempt.toInt())
++                    true
++                }
++            }
 +            .catch { e ->
              if (e is CancellationException) throw e
 +            emit(Snapshot(available = false, unavailableReason = e.toString()))
              Timber.w(e)
              SmartSnackbar.make(e).show()
          }.shareIn(
-@@ -92,6 +102,9 @@ data class NetlinkNeighbour(val proto: Neighbour) {
+@@ -92,6 +112,9 @@ data class NetlinkNeighbour(val proto: Neighbour) {
              replay = 1,
          )
  
@@ -1297,6 +1562,72 @@ index 9b3d975a..e152a87d 100644
          val snapshots = monitorSnapshots.map { it.neighbours }.distinctUntilChanged()
      }
  }
+diff --git a/mobile/src/main/java/be/mygod/vpnhotspot/net/RouteHandoff.kt b/mobile/src/main/java/be/mygod/vpnhotspot/net/RouteHandoff.kt
+new file mode 100644
+index 00000000..e1ceea86
+--- /dev/null
++++ b/mobile/src/main/java/be/mygod/vpnhotspot/net/RouteHandoff.kt
+@@ -0,0 +1,60 @@
++package be.mygod.vpnhotspot.net
++
++internal class RouteHandoff {
++    data class Exit(val handle: Long, val interfaces: Set<String>, val transports: Set<String>,
++                    val underlying: List<Long>?, val validated: Boolean)
++    data class Paths(val primary: Exit?, val fallback: Exit?, val physical: Exit?) {
++        val available get() = primary != null || fallback != null
++    }
++
++    var paths: Paths? = null
++        private set
++    var reason = "initial"
++        private set
++    var changedAt = 0L
++        private set
++    var deadline: Long? = null
++        private set
++    private var lastRestart: Long? = null
++    private var retries = 0
++    private var seenExit = false
++
++    fun observe(next: Paths, now: Long) {
++        val old = paths
++        if (old == next) return
++        paths = next
++        changedAt = System.currentTimeMillis()
++        retries = 0
++        if (!next.available) {
++            reason = "offline"
++            deadline = null
++            return
++        }
++        if (seenExit || reason == "session") {
++            reason = when {
++                old?.available != true -> "restored"
++                old.primary != next.primary -> "primary"
++                old.physical != next.physical -> "default"
++                else -> "fallback"
++            }
++            deadline = maxOf(now + 1500, (lastRestart ?: -5000L) + 5000)
++        } else reason = "initial"
++        seenExit = true
++    }
++
++    fun failed(now: Long) {
++        if (deadline != null) return
++        reason = "session"
++        if (retries < 3) {
++            deadline = now + (1000L shl retries)
++            retries++
++        }
++    }
++
++    fun take(now: Long): Boolean {
++        if (now < (deadline ?: return false)) return false
++        deadline = null
++        lastRestart = now
++        return true
++    }
++}
 diff --git a/mobile/src/main/java/be/mygod/vpnhotspot/net/RouteRecovery.kt b/mobile/src/main/java/be/mygod/vpnhotspot/net/RouteRecovery.kt
 new file mode 100644
 index 00000000..6ec02836
@@ -1335,7 +1666,7 @@ index 00000000..6ec02836
 +    }
 +}
 diff --git a/mobile/src/main/java/be/mygod/vpnhotspot/net/Routing.kt b/mobile/src/main/java/be/mygod/vpnhotspot/net/Routing.kt
-index 955fea59..1c0454d2 100644
+index 955fea59..d1a92db4 100644
 --- a/mobile/src/main/java/be/mygod/vpnhotspot/net/Routing.kt
 +++ b/mobile/src/main/java/be/mygod/vpnhotspot/net/Routing.kt
 @@ -3,6 +3,7 @@ package be.mygod.vpnhotspot.net
@@ -1354,7 +1685,23 @@ index 955fea59..1c0454d2 100644
  import kotlinx.coroutines.launch
  import kotlinx.coroutines.withContext
  import okio.ByteString.Companion.toByteString
-@@ -97,6 +99,9 @@ class Routing(private val caller: Any, private val downstream: String) {
+@@ -42,7 +44,6 @@ import timber.log.Timber
+ import java.io.IOException
+ import java.net.Inet4Address
+ import java.net.Inet6Address
+-import java.util.concurrent.atomic.AtomicBoolean
+ 
+ /**
+  * Builds and updates a root routing session for one downstream interface.
+@@ -86,7 +87,6 @@ class Routing(private val caller: Any, private val downstream: String) {
+     private var upstreamGeneration = 0L
+     private val clients = MutableScatterMap<Inet4Address, MacAddress>()
+     private val allowedMacs = MutableScatterSet<MacAddress>()
+-    private val started = AtomicBoolean()
+     private val job = Job()
+     /**
+      * Set by [stopForClean] so the routing coroutine leaves its daemon session open: [RoutingManager.clean]
+@@ -97,6 +97,9 @@ class Routing(private val caller: Any, private val downstream: String) {
      private var cleaning = false
  
      private sealed class RoutingUpdate(val key: Any) {
@@ -1364,7 +1711,33 @@ index 955fea59..1c0454d2 100644
          class UpstreamSnapshot(val upstream: UpstreamTracker, val value: Upstream?) : RoutingUpdate(upstream)
          class NeighboursSnapshot(val neighbours: Collection<NetlinkNeighbour>) : RoutingUpdate(NeighboursSnapshot) {
              private companion object
-@@ -156,6 +161,9 @@ class Routing(private val caller: Any, private val downstream: String) {
+@@ -106,8 +109,9 @@ class Routing(private val caller: Any, private val downstream: String) {
+         }
+     }
+ 
+-    fun start(): Boolean {
+-        if (!started.compareAndSet(false, true)) return false
++    internal enum class State { CHECKING, APPLIED, INCOMPLETE }
++
++    internal fun start(onState: (State) -> Unit): Job =
+         CoroutineScope(job + CoroutineExceptionHandler { _, e ->
+             Timber.w(e)
+             SmartSnackbar.make(e).show()
+@@ -134,6 +138,7 @@ class Routing(private val caller: Any, private val downstream: String) {
+                     }
+                 }
+                 session = DaemonController.startSession(nextConfig())
++                onState(State.CHECKING)
+                 launch(start = CoroutineStart.UNDISPATCHED) {
+                     session.events.collect { event ->
+                         val ipsecForwardPolicy = event.ipsec_forward_policy ?: throw IOException(
+@@ -151,11 +156,15 @@ class Routing(private val caller: Any, private val downstream: String) {
+                             SmartSnackbar.make(e).show()
+                         }
+                     }
++                    throw IOException("Routing session ended for $downstream")
+                 }
+                 var blockedMacs = initialBlockedMacs.await()
                  var neighbours: Collection<NetlinkNeighbour> = emptyList()
                  Timber.i("Started routing for $downstream by $caller")
                  val pendingUpdates = MutableScatterMap<Any, RoutingUpdate>()
@@ -1374,7 +1747,7 @@ index 955fea59..1c0454d2 100644
                  for (update in updates) {
                      pendingUpdates[update.key] = update
                      while (true) {
-@@ -164,10 +172,12 @@ class Routing(private val caller: Any, private val downstream: String) {
+@@ -164,10 +173,12 @@ class Routing(private val caller: Any, private val downstream: String) {
                      }
                      try {
                          var upstreamChanged = false
@@ -1388,7 +1761,7 @@ index 955fea59..1c0454d2 100644
                                      is RoutingUpdate.UpstreamSnapshot -> {
                                          upstreamChanged = pending.upstream.update(pending.value) || upstreamChanged
                                      }
-@@ -182,7 +192,12 @@ class Routing(private val caller: Any, private val downstream: String) {
+@@ -182,7 +193,12 @@ class Routing(private val caller: Any, private val downstream: String) {
                                  }
                              }
                          }
@@ -1402,7 +1775,7 @@ index 955fea59..1c0454d2 100644
                          var clientSnapshot: ScatterMap<Inet4Address, MacAddress> = clients
                          var allowedMacSnapshot: ScatterSet<MacAddress> = allowedMacs
                          var nextClients: ScatterMap<Inet4Address, MacAddress>? = null
-@@ -220,19 +235,34 @@ class Routing(private val caller: Any, private val downstream: String) {
+@@ -220,19 +236,39 @@ class Routing(private val caller: Any, private val downstream: String) {
                                  true
                              }
                          } else false
@@ -1438,6 +1811,11 @@ index 955fea59..1c0454d2 100644
 +                                val generation = upstreamGeneration
 +                                val incomplete = ack?.routing_incomplete != false
 +                                val drift = ack?.routing_drift == true
++                                onState(when {
++                                    !incomplete -> State.APPLIED
++                                    wait == null -> State.INCOMPLETE
++                                    else -> State.CHECKING
++                                })
 +                                if (incomplete) Timber.w("Routing generation $generation incomplete, drift=$drift")
 +                                val wait = recovery.nextDelay(incomplete, drift)
 +                                if (wait != null) timer = launch {
@@ -1449,7 +1827,7 @@ index 955fea59..1c0454d2 100644
                          }
                          if (clientsChanged) withContext(NonCancellable) {
                              val committedClients = nextClients!!
-@@ -256,6 +286,17 @@ class Routing(private val caller: Any, private val downstream: String) {
+@@ -256,6 +292,18 @@ class Routing(private val caller: Any, private val downstream: String) {
                              allowedMacs.clear()
                              allowedMacs.addAll(nextAllowedMacs!!)
                          }
@@ -1461,12 +1839,34 @@ index 955fea59..1c0454d2 100644
 +                            val result = withContext(NonCancellable) {
 +                                DaemonController.replaceSession(session.id, nextConfig(), reapply = true)
 +                            }
++                            onState(if (result.routing_incomplete) State.INCOMPLETE else State.APPLIED)
 +                            if (result.routing_incomplete) Timber.w("Upstream reapply incomplete for $downstream")
 +                            else Timber.i("Upstream reapply verified for $downstream")
 +                        }
                      } catch (e: CancellationException) {
                          throw e
                      } catch (e: Exception) {
+@@ -271,15 +319,16 @@ class Routing(private val caller: Any, private val downstream: String) {
+                     // CleanRouting, which disposes it even if Clean later fails; don't double-close here.
+                     if (!cleaning) {
+                         // record stats before exiting to prevent stats losing
+-                        if (clients.isNotEmpty() || allowedMacs.isNotEmpty()) TrafficRecorder.update()
+-                        session?.close()
++                        try {
++                            if (clients.isNotEmpty() || allowedMacs.isNotEmpty()) TrafficRecorder.update()
++                        } finally {
++                            session?.close()
++                        }
+                     }
+                     Timber.i("Stopped routing for $downstream by $caller")
+                 }
+             }
+         }
+-        return true
+-    }
+ 
+     private class UpstreamTracker {
+         private var interfaces = emptyList<String>()
 diff --git a/mobile/src/main/java/be/mygod/vpnhotspot/net/monitor/TrafficRecorder.kt b/mobile/src/main/java/be/mygod/vpnhotspot/net/monitor/TrafficRecorder.kt
 index 22a174cb..0491a16c 100644
 --- a/mobile/src/main/java/be/mygod/vpnhotspot/net/monitor/TrafficRecorder.kt
@@ -1540,18 +1940,138 @@ index 22a174cb..0491a16c 100644
  
      /**
 diff --git a/mobile/src/main/java/be/mygod/vpnhotspot/net/monitor/Upstreams.kt b/mobile/src/main/java/be/mygod/vpnhotspot/net/monitor/Upstreams.kt
-index 8d20bc91..c97bf473 100644
+index 8d20bc91..9654f26c 100644
 --- a/mobile/src/main/java/be/mygod/vpnhotspot/net/monitor/Upstreams.kt
 +++ b/mobile/src/main/java/be/mygod/vpnhotspot/net/monitor/Upstreams.kt
-@@ -29,7 +29,7 @@ import kotlinx.coroutines.flow.stateIn
+@@ -18,6 +18,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
+ import kotlinx.coroutines.SupervisorJob
+ import kotlinx.coroutines.channels.Channel
+ import kotlinx.coroutines.channels.awaitClose
++import kotlinx.coroutines.delay
+ import kotlinx.coroutines.flow.Flow
+ import kotlinx.coroutines.flow.SharingStarted
+ import kotlinx.coroutines.flow.StateFlow
+@@ -25,11 +26,15 @@ import kotlinx.coroutines.flow.buffer
+ import kotlinx.coroutines.flow.callbackFlow
+ import kotlinx.coroutines.flow.catch
+ import kotlinx.coroutines.flow.flatMapLatest
++import kotlinx.coroutines.flow.retryWhen
+ import kotlinx.coroutines.flow.stateIn
  import timber.log.Timber
  import java.util.regex.PatternSyntaxException
  
 -data class Upstream(val network: Network, val properties: LinkProperties)
-+class Upstream(val network: Network, val properties: LinkProperties)
++class Upstream(val network: Network, val properties: LinkProperties, val path: Path? = null) {
++    data class Path(val wifi: Boolean, val cellular: Boolean, val vpn: Boolean, val validated: Boolean,
++                    val underlying: List<Network>?)
++}
  
  object Upstreams {
      const val KEY_PRIMARY = "service.upstream"
+@@ -59,7 +64,7 @@ object Upstreams {
+         register = { Services.registerNetworkCallback(vpnRequest, it) },
+         onLinkPropertiesChanged = { network, properties -> selectAvailable(network, properties, true) },
+         onLost = { network -> removeAvailable(network) { Timber.d("Switching to $it as VPN interface") } },
+-    )
++    ).stateIn(scope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), null)
+     val default = source(
+         register = {
+             if (Build.VERSION.SDK_INT >= 31) {
+@@ -67,8 +72,7 @@ object Upstreams {
+             } else Services.connectivity.requestNetwork(defaultRequest, it, Services.mainHandler)
+         },
+         onLinkPropertiesChanged = { network, properties ->
+-            current = network
+-            Emission(Upstream(network, properties))
++            if (current != network) null else Emission(Upstream(network, properties))
+         },
+         onLost = { network ->
+             if (current != network) null else {
+@@ -76,7 +80,8 @@ object Upstreams {
+                 Emission(null)
+             }
+         },
+-    )
++        bestMatch = true,
++    ).stateIn(scope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), null)
+ 
+     fun iface(ifaceRegex: String): Flow<Upstream?> {
+         val iface: (String) -> Boolean = try {
+@@ -142,29 +147,61 @@ object Upstreams {
+         register: (ConnectivityManager.NetworkCallback) -> Unit,
+         onLinkPropertiesChanged: SourceState.(Network, LinkProperties) -> Emission?,
+         onLost: SourceState.(Network) -> Emission?,
+-    ) = callbackFlow {
++        bestMatch: Boolean = false,
++    ) = callbackFlow<Upstream?> {
+         trySend(null)
+         val state = SourceState()
++        val paths = HashMap<Network, Upstream.Path>()
++        var selected: Upstream? = null
++        fun publish(emission: Emission?) {
++            if (emission == null) return
++            selected = emission.upstream?.let { Upstream(it.network, it.properties, paths[it.network]) }
++            trySend(selected)
++        }
+         val callback = object : ConnectivityManager.NetworkCallback() {
++            override fun onAvailable(network: Network) {
++                if (bestMatch && state.current != network) {
++                    paths.clear()
++                    state.current = network
++                }
++            }
++
++            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
++                if (bestMatch && state.current != network) return
++                val path = Upstream.Path(
++                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
++                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
++                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
++                    capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
++                    if (Build.VERSION.SDK_INT >= 31) capabilities.underlyingNetworks else null,
++                )
++                if (paths.put(network, path) == path) return
++                selected?.takeIf { it.network == network }?.let { publish(Emission(it)) }
++            }
++
+             override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+-                state.onLinkPropertiesChanged(network, properties)?.let { trySend(it.upstream) }
++                publish(state.onLinkPropertiesChanged(network, properties))
+             }
+ 
+             override fun onLost(network: Network) {
+-                state.onLost(network)?.let { trySend(it.upstream) }
++                paths.remove(network)
++                publish(state.onLost(network))
+             }
+         }
+-        var registered = false
+-        try {
+-            register(callback)
+-            registered = true
+-        } catch (e: Exception) {
+-            if (e is CancellationException) throw e
+-            Timber.w(e)
+-            SmartSnackbar.make(e).show()
++        register(callback)
++        awaitClose { Services.connectivity.unregisterNetworkCallback(callback) }
++    }.buffer(Channel.CONFLATED).retryWhen { cause, attempt ->
++        if (cause !is RuntimeException || cause is SecurityException || cause is CancellationException || attempt >= 3) false else {
++            Timber.w(cause)
++            delay(1000L shl attempt.toInt())
++            true
+         }
+-        awaitClose { if (registered) Services.connectivity.unregisterNetworkCallback(callback) }
+-    }.buffer(Channel.CONFLATED)
++    }.catch { cause ->
++        if (cause !is Exception || cause is CancellationException) throw cause
++        Timber.w(cause)
++        SmartSnackbar.make(cause).show()
++        emit(null)
++    }
+ 
+     private fun preferenceFlow(key: String) = callbackFlow {
+         trySend(app.pref.getString(key, null))
 diff --git a/mobile/src/main/java/be/mygod/vpnhotspot/root/WebListener.kt b/mobile/src/main/java/be/mygod/vpnhotspot/root/WebListener.kt
 new file mode 100644
 index 00000000..63306543
@@ -2408,6 +2928,88 @@ index 6f67ff5a..4c36eea3 100644
  }
  
  pub fn neighbour_monitor_update_frame<I>(
+diff --git a/mobile/src/test/java/be/mygod/vpnhotspot/net/RouteHandoffTest.kt b/mobile/src/test/java/be/mygod/vpnhotspot/net/RouteHandoffTest.kt
+new file mode 100644
+index 00000000..d3bd96b9
+--- /dev/null
++++ b/mobile/src/test/java/be/mygod/vpnhotspot/net/RouteHandoffTest.kt
+@@ -0,0 +1,76 @@
++package be.mygod.vpnhotspot.net
++
++import be.mygod.vpnhotspot.net.RouteHandoff.Exit
++import be.mygod.vpnhotspot.net.RouteHandoff.Paths
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class RouteHandoffTest {
++    private val wifi = Exit(10, setOf("wlan0"), setOf("Wi-Fi"), null, true)
++    private val cell = Exit(20, setOf("rmnet0"), setOf("cellular"), null, true)
++    private val vpn = Exit(30, setOf("tun0"), setOf("VPN"), listOf(10L), true)
++    private val home = Paths(null, wifi, wifi)
++    private val away = Paths(null, cell, cell)
++    private val tunnel = Paths(vpn, wifi, wifi)
++
++    @Test
++    fun sameRepeaterNewExit() {
++        for ((before, after) in listOf(
++            home to away, away to home, home to tunnel, tunnel to home,
++            tunnel to Paths(vpn, cell, cell), Paths(vpn, cell, cell) to tunnel,
++            tunnel to tunnel.copy(primary = vpn.copy(handle = 31)),
++            tunnel to tunnel.copy(primary = vpn.copy(underlying = listOf(20L))),
++            Paths(vpn, null, wifi) to Paths(vpn, null, cell),
++            home to home.copy(fallback = wifi.copy(validated = false)),
++        )) {
++            val handoff = RouteHandoff()
++            handoff.observe(before, 0)
++            assertNull(handoff.deadline)
++            handoff.observe(after, 100)
++            handoff.observe(after, 1500)
++            assertFalse(handoff.take(1599))
++            assertTrue("missing scoped handoff for $after", handoff.take(1600))
++            assertFalse(handoff.take(60_000))
++            assertEquals(after, handoff.paths)
++        }
++    }
++
++    @Test
++    fun latestPathSurvivesCooldownAndNoNetwork() {
++        val handoff = RouteHandoff()
++        handoff.observe(home, 0)
++        handoff.observe(away, 100)
++        assertTrue(handoff.take(1600))
++        handoff.observe(tunnel, 2000)
++        handoff.observe(away, 3000)
++        assertFalse(handoff.take(6599))
++        assertTrue(handoff.take(6600))
++        assertEquals(away, handoff.paths)
++        handoff.observe(home, 7000)
++        handoff.observe(Paths(null, null, wifi), 7100)
++        assertFalse(handoff.take(1_800_000))
++        handoff.observe(away, 1_800_100)
++        assertTrue(handoff.take(1_801_600))
++        assertEquals("restored", handoff.reason)
++    }
++
++    @Test
++    fun workerFailureIsBounded() {
++        val handoff = RouteHandoff()
++        handoff.observe(home, 0)
++        var now = 0L
++        for (wait in listOf(1000L, 2000L, 4000L)) {
++            handoff.failed(now)
++            now += wait
++            assertFalse(handoff.take(now - 1))
++            assertTrue("missing worker recovery", handoff.take(now))
++        }
++        handoff.failed(now)
++        assertNull(handoff.deadline)
++        handoff.observe(away, 12_000)
++        assertTrue(handoff.take(13_500))
++    }
++}
 diff --git a/mobile/src/test/java/be/mygod/vpnhotspot/net/RouteRecoveryTest.kt b/mobile/src/test/java/be/mygod/vpnhotspot/net/RouteRecoveryTest.kt
 new file mode 100644
 index 00000000..fbf63808
