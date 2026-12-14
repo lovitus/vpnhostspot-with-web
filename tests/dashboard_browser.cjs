@@ -29,6 +29,8 @@ const status = {
   traffic: {sendBytes: 1234567, receiveBytes: 7654321, sendBytesPerSecond: 1200, receiveBytesPerSecond: 2400},
   vpn: upstream, primary: upstream, fallback: null, selectedUpstream: upstream, fallbackInUse: null, currentEgress: null,
   diagnostics: {daemon: null, counterObservation: 'recorder_reply_observed', counterSampledAt: 1234567890000, counterAgeMillis: 1000,
+    routingState:'applied',recovery:{physical:['rmnet0'],transports:['cellular'],primaryTransports:['VPN'],
+      reason:'default',available:true,pending:false,attempts:2,changedAt:1234567800000,restartedAt:1234567801500},
     recentErrors: [], appVersion: '3.0.8-p4', versionCode: 2011004, patchRelease: '0005-dashboard-schema3',
     android: '16', androidApi: 36, kernel: 'test-kernel', deviceUptimeMillis: 999999},
 };
@@ -65,6 +67,9 @@ const server = http.createServer((req,res) => {
   await probe.clock.pauseAt(new Date(start.getTime()+10000));
   await probe.goto('http://127.0.0.1:'+server.address().port+'/');
   await probe.locator('#clients .client-card').first().waitFor();
+  assert.ok((await probe.locator('#links').innerText()).includes('默认网络变化'),'missing handoff diagnostics');
+  assert.match(await probe.locator('#links').innerText(),/cellular · rmnet0/);
+  assert.match(await probe.locator('#links').innerText(),/规则已应用/);
   const suspend=()=>probe.evaluate(()=>window.dispatchEvent(new Event('pagehide')));
   await suspend();
   const beforeHide=requests;
